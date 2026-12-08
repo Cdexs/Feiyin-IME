@@ -148,6 +148,8 @@ config.json
 !.github/workflows/
 .github/workflows/*
 !.github/workflows/secret-scan.yml
+!.github/workflows/build.yml
+!.github/workflows/release.yml
 
 # ===== OS =====
 .DS_Store
