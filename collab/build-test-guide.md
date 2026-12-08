@@ -11,6 +11,8 @@
 
 **不要频繁出包。** 构建耗时约 47s，必须由 Orchestrator 明确指令后才出包。
 
+> **默认只出 release（2026-12-08 规则）**：无论本地或 GitHub Actions（`.github/workflows/build.yml`），在没有特别指令时**默认只编/出 `release` 产物**（`run_tests=false`，跳过耗时较长的 debug 单测编译）；仅在用户明确要求跑单测验证，或通过 `.github/workflows/release.yml` 正式发版时才运行完整单元测试。
+
 | 场景        | 操作                    |
 | --------- | --------------------- |
 | 单个代码改动完成  | `cargo check`，**不出包** |

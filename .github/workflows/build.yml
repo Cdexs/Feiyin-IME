@@ -13,10 +13,10 @@ on:
           - windows
           - macos
       run_tests:
-        description: "打包前运行单元测试 (UI + Rust)"
+        description: "打包前运行单元测试 (默认 false，仅出 release 包)"
         type: boolean
         required: true
-        default: true
+        default: false
 
 jobs:
   build-windows:
