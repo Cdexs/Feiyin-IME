@@ -24,6 +24,10 @@ jobs:
     if: ${{ inputs.platform == 'both' || inputs.platform == 'windows' }}
     runs-on: windows-latest
     steps:
+      - name: Preserve LF line endings on checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
