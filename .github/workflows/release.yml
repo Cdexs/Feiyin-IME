@@ -1,0 +1,332 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布版本 Tag（例如 v0.9.9；若不存在将基于当前分支提交自动创建）"
+        type: string
+        required: true
+      platform:
+        description: "选择发布端 (both / windows / macos)"
+        type: choice
+        required: true
+        default: "both"
+        options:
+          - both
+          - windows
+          - macos
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve release target & version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      run_windows: ${{ steps.resolve.outputs.run_windows }}
+      run_macos: ${{ steps.resolve.outputs.run_macos }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag, version, and platform selection
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            REF="${GITHUB_REF_NAME}"
+            case "$TAG" in
+              *-win)
+                RUN_WIN="true"
+                RUN_MACOS="false"
+                ;;
+              *-macos)
+                RUN_WIN="false"
+                RUN_MACOS="true"
+                ;;
+              *)
+                RUN_WIN="true"
+                RUN_MACOS="true"
+                ;;
+            esac
+          else
+            TAG="${{ inputs.tag }}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+              echo "❌ 非法版本号 Tag: $TAG（示例：v0.9.9）" >&2
+              exit 1
+            fi
+            case "${{ inputs.platform }}" in
+              both)    RUN_WIN="true";  RUN_MACOS="true" ;;
+              windows) RUN_WIN="true";  RUN_MACOS="false" ;;
+              macos)   RUN_WIN="false"; RUN_MACOS="true" ;;
+              *)       echo "Unsupported platform: ${{ inputs.platform }}" >&2; exit 1 ;;
+            esac
+            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+              REF="$TAG"
+            else
+              REF="${{ github.sha }}"
+            fi
+          fi
+
+          VERSION="${TAG#v}"
+          VERSION="${VERSION%%-*}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "run_windows=$RUN_WIN" >> "$GITHUB_OUTPUT"
+          echo "run_macos=$RUN_MACOS" >> "$GITHUB_OUTPUT"
+          echo "Resolved: tag=$TAG version=$VERSION ref=$REF windows=$RUN_WIN macos=$RUN_MACOS"
+
+  build-windows:
+    name: Release Windows
+    needs: prepare
+    if: ${{ needs.prepare.outputs.run_windows == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "ui/package-lock.json"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+
+      - name: Build UI & run frontend tests
+        shell: pwsh
+        run: |
+          Set-Location ui
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --bins
+
+      - name: Build Tauri UI & main binaries (release)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+          cargo build --release
+
+      - name: Assemble Publish directory, portable zip & Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ needs.prepare.outputs.version }}"
+
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init-publish.ps1
+
+          $rules = @("itn-rules.toml", "scene-rules.toml", "homophone-rules.toml", "wordbook-rules.toml")
+          foreach ($r in $rules) {
+            Copy-Item -Path $r -Destination "Publish\$r" -Force
+            Copy-Item -Path $r -Destination "target\release\$r" -Force
+          }
+
+          New-Item -ItemType Directory -Path "dist\release-assets" -Force | Out-Null
+          $portableDir = "dist\portable\FeiyinIME"
+          if (Test-Path "dist\portable") { Remove-Item "dist\portable" -Recurse -Force }
+          New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+
+          $portableFiles = @(
+            "feiyin-ime.exe", "feiyin-ime-ui.exe", "crash-reporter.exe",
+            "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll",
+            "itn-rules.toml", "scene-rules.toml", "homophone-rules.toml", "wordbook-rules.toml",
+            "config.toml"
+          )
+          foreach ($f in $portableFiles) {
+            Copy-Item -Path "Publish\$f" -Destination "$portableDir\$f" -Force
+          }
+          Copy-Item -Path "assets\default-config.toml" -Destination "$portableDir\default-config.toml" -Force
+          Copy-Item -Path "assets\icons" -Destination "$portableDir\icons" -Recurse -Force
+
+          $zipPath = "dist\release-assets\VoiceIME-Portable-win-x64-$version.zip"
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) { $iscc = $defaultIscc }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$version" "installer\voice-ime.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Move-Item -Path "dist\VoiceIME-Setup-$version.exe" -Destination "dist\release-assets\VoiceIME-Setup-$version.exe" -Force
+
+          Set-Location "dist\release-assets"
+          Get-FileHash -Algorithm SHA256 VoiceIME-Setup-$version.exe, VoiceIME-Portable-win-x64-$version.zip |
+            ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" } |
+            Out-File -FilePath "SHA256SUMS-windows.txt" -Encoding ascii
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/release-assets/*
+          retention-days: 5
+
+  build-macos:
+    name: Release macOS
+    needs: prepare
+    if: ${{ needs.prepare.outputs.run_macos == 'true' }}
+    runs-on: macos-latest
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "ui/package-lock.json"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+
+      - name: Build UI & run frontend tests
+        run: |
+          cd ui
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --bins
+
+      - name: Build Tauri UI & main binaries (release)
+        run: |
+          cargo build --release
+          cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+
+      - name: Package macOS .app bundle
+        env:
+          MACOS_CODESIGN_P12: ${{ secrets.MACOS_CODESIGN_P12 }}
+          MACOS_CODESIGN_PASSWORD: ${{ secrets.MACOS_CODESIGN_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          ARCH="$(uname -m)"
+
+          APP_DIR="dist/飞音智能语音输入.app"
+          MACOS_DIR="$APP_DIR/Contents/MacOS"
+          RES_DIR="$APP_DIR/Contents/Resources"
+
+          rm -rf "$APP_DIR"
+          mkdir -p "$MACOS_DIR" "$RES_DIR" "dist/release-assets"
+
+          cp target/release/feiyin-ime "$MACOS_DIR/feiyin-ime"
+          cp target/release/feiyin-ime-ui "$MACOS_DIR/feiyin-ime-ui"
+          cp target/release/crash-reporter "$MACOS_DIR/crash-reporter"
+          chmod +x "$MACOS_DIR/feiyin-ime" "$MACOS_DIR/feiyin-ime-ui" "$MACOS_DIR/crash-reporter"
+
+          for f in itn-rules.toml scene-rules.toml homophone-rules.toml wordbook-rules.toml; do
+            cp "$f" "$RES_DIR/$f"
+            ln -s "../Resources/$f" "$MACOS_DIR/$f"
+          done
+          cp src-tauri/icons/icon.icns "$RES_DIR/icon.icns"
+
+          cp scripts/Info.plist "$APP_DIR/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $VERSION" "$APP_DIR/Contents/Info.plist"
+
+          if [ -n "${MACOS_CODESIGN_P12:-}" ] && [ -n "${MACOS_CODESIGN_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+            KEYCHAIN_PASS="ci-temp-keychain"
+            echo "$MACOS_CODESIGN_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "${MACOS_CODESIGN_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$APP_DIR"
+          else
+            codesign --force --sign - "$APP_DIR"
+          fi
+
+          codesign --verify --deep --strict "$APP_DIR"
+          ZIP_NAME="FeiyinIME-macos-${ARCH}-${VERSION}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "dist/release-assets/${ZIP_NAME}"
+          (cd dist/release-assets && shasum -a 256 "${ZIP_NAME}" > SHA256SUMS-macos.txt)
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/release-assets/*
+          retention-days: 5
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-windows, build-macos]
+    if: ${{ !failure() && !cancelled() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built assets
+        uses: actions/download-artifact@v4
+        with:
+          path: assets-to-upload
+          merge-multiple: true
+
+      - name: Create or update public GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REF: ${{ needs.prepare.outputs.ref }}
+        run: |
+          set -euo pipefail
+          ls -lh assets-to-upload/
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading/updating assets..."
+            gh release upload "$TAG" assets-to-upload/* --clobber
+          else
+            echo "Creating public release $TAG targeting $REF..."
+            gh release create "$TAG" assets-to-upload/* \
+              --target "$REF" \
+              --title "$TAG" \
+              --generate-notes
+          fi

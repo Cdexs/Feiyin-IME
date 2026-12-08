@@ -1,11 +1,13 @@
-﻿; Voice IME Inno Setup Script
+; Voice IME Inno Setup Script
 ; Version: 0.9.8
 ; Compile with: Inno Setup 6.x (https://jrsoftware.org/isinfo.php)
 ; RELEASE-ISS-FROM-PUBLISH-400：全部产物改从 ..\Publish\ 取；安装包不带模型（Gavin 定）。
 
 #define MyAppName      "飞音语音输入"
 #define MyAppNameEn    "Voice IME"
-#define MyAppVersion   "0.9.8"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.9.8"
+#endif
 #define MyAppPublisher "Feiyin Voice Input Project"
 #define MyAppURL       ""
 #define MyAppExeName   "feiyin-ime.exe"

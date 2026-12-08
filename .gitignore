@@ -144,7 +144,12 @@ config.json
 /version_check.json
 
 # ===== GitHub Actions (macOS CI not yet ready) =====
-.github/
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/secret-scan.yml
+!.github/workflows/build.yml
+!.github/workflows/release.yml
 
 # ===== OS =====
 .DS_Store
