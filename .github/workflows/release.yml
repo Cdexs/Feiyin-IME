@@ -120,22 +120,34 @@ jobs:
       - name: Build UI & run frontend tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          npm install -g npm@11.16.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Set-Location ui
           npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Rust unit tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           cargo test --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Tauri UI & main binaries (release)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Assemble Publish directory, portable zip & Inno Setup installer
         shell: pwsh
@@ -227,6 +239,7 @@ jobs:
 
       - name: Build UI & run frontend tests
         run: |
+          npm install -g npm@11.16.0
           cd ui
           npm ci
           npm test
