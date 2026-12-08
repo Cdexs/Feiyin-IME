@@ -1,0 +1,248 @@
+name: Manual Build & Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "选择构建平台 (windows / macos / both)"
+        type: choice
+        required: true
+        default: "both"
+        options:
+          - both
+          - windows
+          - macos
+      run_tests:
+        description: "打包前运行单元测试 (UI + Rust)"
+        type: boolean
+        required: true
+        default: true
+
+jobs:
+  build-windows:
+    name: Build Windows (Installer + Portable)
+    if: ${{ inputs.platform == 'both' || inputs.platform == 'windows' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "ui/package-lock.json"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+
+      - name: Install frontend dependencies & build UI
+        shell: pwsh
+        run: |
+          Set-Location ui
+          npm ci
+          if ("${{ inputs.run_tests }}" -eq "true") {
+            npm test
+          }
+          npm run build
+
+      - name: Run Rust unit tests
+        if: ${{ inputs.run_tests }}
+        shell: pwsh
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --bins
+
+      - name: Build Tauri UI & main binaries (release)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+          cargo build --release
+
+      - name: Assemble Publish directory & portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $appVersion = $Matches[1]
+          } else {
+            throw "Cannot extract version from Cargo.toml"
+          }
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          echo "APP_VERSION=$appVersion" >> $env:GITHUB_ENV
+          echo "PKG_SUFFIX=$appVersion-$shortSha" >> $env:GITHUB_ENV
+
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init-publish.ps1
+
+          $rules = @("itn-rules.toml", "scene-rules.toml", "homophone-rules.toml", "wordbook-rules.toml")
+          foreach ($r in $rules) {
+            Copy-Item -Path $r -Destination "Publish\$r" -Force
+            Copy-Item -Path $r -Destination "target\release\$r" -Force
+          }
+
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          $portableDir = "dist\portable\FeiyinIME"
+          if (Test-Path "dist\portable") { Remove-Item "dist\portable" -Recurse -Force }
+          New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+
+          $portableFiles = @(
+            "feiyin-ime.exe", "feiyin-ime-ui.exe", "crash-reporter.exe",
+            "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll",
+            "itn-rules.toml", "scene-rules.toml", "homophone-rules.toml", "wordbook-rules.toml",
+            "config.toml"
+          )
+          foreach ($f in $portableFiles) {
+            Copy-Item -Path "Publish\$f" -Destination "$portableDir\$f" -Force
+          }
+          Copy-Item -Path "assets\default-config.toml" -Destination "$portableDir\default-config.toml" -Force
+          Copy-Item -Path "assets\icons" -Destination "$portableDir\icons" -Recurse -Force
+
+          $zipPath = "dist\VoiceIME-Portable-win-x64-$appVersion-$shortSha.zip"
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) { $iscc = $defaultIscc }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found"
+          }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" "installer\voice-ime.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = "dist\VoiceIME-Setup-$env:APP_VERSION.exe"
+          $taggedSetupExe = "dist\VoiceIME-Setup-$env:PKG_SUFFIX.exe"
+          if ($setupExe -ne $taggedSetupExe) {
+            Move-Item -Path $setupExe -Destination $taggedSetupExe -Force
+          }
+          Get-ChildItem dist\*.exe, dist\*.zip | Select-Object Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/VoiceIME-*.exe
+            dist/VoiceIME-*.zip
+          retention-days: 14
+
+  build-macos:
+    name: Build macOS (.app.zip)
+    if: ${{ inputs.platform == 'both' || inputs.platform == 'macos' }}
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "ui/package-lock.json"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+
+      - name: Install frontend dependencies & build UI
+        run: |
+          cd ui
+          npm ci
+          if [ "${{ inputs.run_tests }}" = "true" ]; then
+            npm test
+          fi
+          npm run build
+
+      - name: Run Rust unit tests
+        if: ${{ inputs.run_tests }}
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --bins
+
+      - name: Build Tauri UI & main binaries (release)
+        run: |
+          cargo build --release
+          cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+
+      - name: Package macOS .app bundle
+        env:
+          MACOS_CODESIGN_P12: ${{ secrets.MACOS_CODESIGN_P12 }}
+          MACOS_CODESIGN_PASSWORD: ${{ secrets.MACOS_CODESIGN_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          VERSION="$(grep '^version' Cargo.toml | head -1 | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ARCH="$(uname -m)"
+
+          APP_DIR="dist/飞音智能语音输入.app"
+          MACOS_DIR="$APP_DIR/Contents/MacOS"
+          RES_DIR="$APP_DIR/Contents/Resources"
+
+          rm -rf "$APP_DIR"
+          mkdir -p "$MACOS_DIR" "$RES_DIR"
+
+          cp target/release/feiyin-ime "$MACOS_DIR/feiyin-ime"
+          cp target/release/feiyin-ime-ui "$MACOS_DIR/feiyin-ime-ui"
+          cp target/release/crash-reporter "$MACOS_DIR/crash-reporter"
+          chmod +x "$MACOS_DIR/feiyin-ime" "$MACOS_DIR/feiyin-ime-ui" "$MACOS_DIR/crash-reporter"
+
+          for f in itn-rules.toml scene-rules.toml homophone-rules.toml wordbook-rules.toml; do
+            cp "$f" "$RES_DIR/$f"
+            ln -s "../Resources/$f" "$MACOS_DIR/$f"
+          done
+          cp src-tauri/icons/icon.icns "$RES_DIR/icon.icns"
+
+          cp scripts/Info.plist "$APP_DIR/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $VERSION" "$APP_DIR/Contents/Info.plist"
+
+          if [ -n "${MACOS_CODESIGN_P12:-}" ] && [ -n "${MACOS_CODESIGN_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+            KEYCHAIN_PASS="ci-temp-keychain"
+            echo "$MACOS_CODESIGN_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "${MACOS_CODESIGN_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$APP_DIR"
+          else
+            codesign --force --sign - "$APP_DIR"
+          fi
+
+          codesign --verify --deep --strict "$APP_DIR"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "dist/FeiyinIME-macos-${ARCH}-${VERSION}-${SHORT_SHA}.zip"
+          ls -lh dist/*.zip
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: dist/*.zip
+          retention-days: 14
