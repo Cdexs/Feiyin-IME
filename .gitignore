@@ -94,6 +94,7 @@ QWEN.md
 # 注：同目录的 acl-manifests / capabilities / desktop-schema / windows-schema 仍为跟踪状态，
 # 本条只排除 macOS 侧新产生的这一份（Gavin 2026-07-30 决定）。
 src-tauri/gen/schemas/macOS-schema.json
+src-tauri/gen/schemas/linux-schema.json
 
 # ===== Design draft icons =====
 src-tauri/icons/preview-*.png
