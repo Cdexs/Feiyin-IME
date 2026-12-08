@@ -152,6 +152,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path "src-tauri\target\release\feiyin-ime-ui.exe") {
+            Copy-Item -Path "src-tauri\target\release\feiyin-ime-ui.exe" -Destination "target\release\feiyin-ime-ui.exe" -Force
+          }
 
       - name: Assemble Publish directory, portable zip & Inno Setup installer
         shell: pwsh
@@ -160,6 +163,7 @@ jobs:
           $version = "${{ needs.prepare.outputs.version }}"
 
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init-publish.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $rules = @("itn-rules.toml", "scene-rules.toml", "homophone-rules.toml", "wordbook-rules.toml")
           foreach ($r in $rules) {
@@ -258,6 +262,9 @@ jobs:
         run: |
           cargo build --release
           cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+          if [ -f src-tauri/target/release/feiyin-ime-ui ]; then
+            cp src-tauri/target/release/feiyin-ime-ui target/release/feiyin-ime-ui
+          fi
 
       - name: Package macOS .app bundle
         env:
