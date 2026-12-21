@@ -6,8 +6,8 @@
 
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -15,6 +15,12 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
 
 use super::pairing::fingerprint;
+
+/// 服务端支持的最高 HTTP / WebSocket 协议版本（API.md §11.1）。
+pub const SUPPORTED_PROTOCOL: u32 = 1;
+
+/// 自动模式下外网先连上后，再给内网的等待时间（内网优先，API.md §3.6）。
+pub const LAN_GRACE: Duration = Duration::from_millis(300);
 
 /// 只认一个指纹的校验器。`want = None` ⇒ 什么证书都收（只用于取指纹），并记下看到的指纹。
 #[derive(Debug)]
@@ -127,16 +133,63 @@ pub fn tcp_connect(endpoint: &str, timeout: Duration) -> io::Result<TcpStream> {
     Err(last)
 }
 
-type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+/// 候选地址同时试 TCP；排在前面的优先（自动模式 = 内网在前）。返回 `(连接, 地址, "lan"|"wan")`。
+/// 外网先通则等内网 [`LAN_GRACE`]，内网没来才用外网（API.md §3.6）。
+pub fn race_tcp(
+    candidates: &[(&str, &'static str)],
+    timeout: Duration,
+) -> io::Result<(TcpStream, String, &'static str)> {
+    if candidates.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no endpoints"));
+    }
+    let (tx, rx) = mpsc::channel();
+    for (rank, (endpoint, net)) in candidates.iter().enumerate() {
+        let (tx, endpoint, net) = (tx.clone(), endpoint.to_string(), *net);
+        std::thread::spawn(move || {
+            let r = tcp_connect(&endpoint, timeout);
+            let _ = tx.send((rank, endpoint, net, r));
+        });
+    }
+    drop(tx);
+    let mut best: Option<(TcpStream, String, &'static str)> = None;
+    let mut deadline: Option<Instant> = None;
+    let mut last_err: Option<io::Error> = None;
+    loop {
+        let msg = match deadline {
+            None => rx.recv().ok(),
+            Some(d) => rx
+                .recv_timeout(d.saturating_duration_since(Instant::now()))
+                .ok(),
+        };
+        let Some((rank, endpoint, net, r)) = msg else {
+            break;
+        };
+        match r {
+            Ok(s) if rank == 0 => return Ok((s, endpoint, net)),
+            Ok(s) => {
+                if best.is_none() {
+                    best = Some((s, endpoint, net));
+                    deadline = Some(Instant::now() + LAN_GRACE);
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    best.ok_or_else(|| last_err.unwrap_or_else(|| io::Error::other("unreachable")))
+}
 
-/// TCP + TLS 握手（`want = None` 不校验指纹）。握手失败时校验器里仍留着对方指纹，供判断「证书换了」。
-fn tls_connect(
+pub type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// 已有 TCP 连接升级到 TLS 1.3 握手。
+pub fn tls_wrap(
+    mut tcp: TcpStream,
     endpoint: &str,
     verifier: &Arc<PinnedCert>,
     timeout: Duration,
 ) -> io::Result<TlsStream> {
     let config = client_config(Arc::clone(verifier))?;
-    let mut tcp = tcp_connect(endpoint, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
     let mut conn =
@@ -145,6 +198,16 @@ fn tls_connect(
         conn.complete_io(&mut tcp)?;
     }
     Ok(rustls::StreamOwned::new(conn, tcp))
+}
+
+/// TCP + TLS 握手（`want = None` 不校验指纹）。握手失败时校验器里仍留着对方指纹，供判断「证书换了」。
+pub fn tls_connect(
+    endpoint: &str,
+    verifier: &Arc<PinnedCert>,
+    timeout: Duration,
+) -> io::Result<TlsStream> {
+    let tcp = tcp_connect(endpoint, timeout)?;
+    tls_wrap(tcp, endpoint, verifier, timeout)
 }
 
 /// 连上去只做 TLS 握手，取回对方证书指纹（手输配对的首次确认用；不发 key、不升级 WebSocket）。
@@ -222,7 +285,8 @@ pub fn check_access(
     Ok(AccessCheck::Rejected(code, body))
 }
 
-/// FLASH-P3-C：flashasr `GET /v1/status` 返回的服务状态（协议 §5.5）。缺字段按默认值（`false` / 空串）。
+/// FLASH-P3-C / API.md §7.1：flashasr `GET /v1/status` 返回的服务状态。
+/// 旧版服务端缺 `protocol` / session 容量字段时为 `None`（按「未知」处理）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ServerStatus {
@@ -232,6 +296,10 @@ pub struct ServerStatus {
     pub llm_configured: bool,
     pub paused: bool,
     pub version: String,
+    pub protocol: Option<u32>,
+    pub max_sessions: Option<u32>,
+    pub active_sessions: Option<u32>,
+    pub free_sessions: Option<u32>,
 }
 
 /// FLASH-P3-C：「取服务状态」的结果（与 [`AccessCheck`] 同口径）。
@@ -240,35 +308,23 @@ pub enum StatusCheck {
     Ok(ServerStatus),
     /// 证书与配对时记下的不一致。
     FingerprintMismatch,
-    /// 服务端拒绝：HTTP 状态 + 正文 `{"error":"…"}` 里的错误码（如 401 `InvalidKey`；取不到 ⇒ 空串）。
+    /// 服务端拒绝：HTTP 状态 + 正文 `{"error":"…"}` 或纯文本里的错误码（如 401 `InvalidKey`）。
     Rejected(u16, String),
 }
 
-/// 状态响应最长字节数（正常不到 200 字节；超出说明对方不是 flashasr，读到这里就停）。
+/// `POST /v1/profile/voiceprint/reset` 结果（API.md §7.2）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceprintResetCheck {
+    Ok,
+    FingerprintMismatch,
+    Rejected(u16, String),
+}
+
+/// 状态响应最长字节数（正常不到 400 字节；超出说明对方不是 flashasr，读到这里就停）。
 const MAX_STATUS_RESPONSE: usize = 64 * 1024;
 
-/// FLASH-P3-C：取服务状态：证书钉扎通过后才发 key（协议 §2.2 / §5.5，`Authorization: Bearer <key>`），
-/// 读完头部与 `Content-Length` 正文（服务端回完即断开，读到 EOF 也算完），解析 JSON。
-/// 写法照 [`check_access`]。网络不通 / 响应不认识 ⇒ `Err`。
-pub fn fetch_status(
-    endpoint: &str,
-    fingerprint: &str,
-    key: &str,
-    timeout: Duration,
-) -> io::Result<StatusCheck> {
-    use std::io::{Read, Write};
-    let verifier = PinnedCert::new(Some(fingerprint));
-    let mut s = match tls_connect(endpoint, &verifier, timeout) {
-        Ok(s) => s,
-        Err(_) if verifier.mismatched() => return Ok(StatusCheck::FingerprintMismatch),
-        Err(e) => return Err(e),
-    };
-    let req = format!(
-        "GET /v1/status HTTP/1.1\r\nHost: {endpoint}\r\nAuthorization: Bearer {key}\r\n\
-         Connection: close\r\n\r\n"
-    );
-    s.write_all(req.as_bytes())?;
-    s.flush()?;
+fn read_http_response(s: &mut TlsStream) -> io::Result<Vec<u8>> {
+    use std::io::Read;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -290,7 +346,55 @@ pub fn fetch_status(
     }
     s.conn.send_close_notify();
     let _ = s.conn.complete_io(&mut s.sock);
+    Ok(buf)
+}
+
+/// FLASH-P3-C：取服务状态：证书钉扎通过后才发 key（API.md §4.2 / §7.1，`Authorization: Bearer <key>`）。
+pub fn fetch_status(
+    endpoint: &str,
+    fingerprint: &str,
+    key: &str,
+    timeout: Duration,
+) -> io::Result<StatusCheck> {
+    use std::io::Write;
+    let verifier = PinnedCert::new(Some(fingerprint));
+    let mut s = match tls_connect(endpoint, &verifier, timeout) {
+        Ok(s) => s,
+        Err(_) if verifier.mismatched() => return Ok(StatusCheck::FingerprintMismatch),
+        Err(e) => return Err(e),
+    };
+    let req = format!(
+        "GET /v1/status HTTP/1.1\r\nHost: {endpoint}\r\nAuthorization: Bearer {key}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes())?;
+    s.flush()?;
+    let buf = read_http_response(&mut s)?;
     parse_status_response(&buf).ok_or_else(|| io::Error::other("bad response"))
+}
+
+/// API.md §7.2：`POST /v1/profile/voiceprint/reset`，清空当前 `user_id` 声纹。
+pub fn reset_voiceprint(
+    endpoint: &str,
+    fingerprint: &str,
+    key: &str,
+    timeout: Duration,
+) -> io::Result<VoiceprintResetCheck> {
+    use std::io::Write;
+    let verifier = PinnedCert::new(Some(fingerprint));
+    let mut s = match tls_connect(endpoint, &verifier, timeout) {
+        Ok(s) => s,
+        Err(_) if verifier.mismatched() => return Ok(VoiceprintResetCheck::FingerprintMismatch),
+        Err(e) => return Err(e),
+    };
+    let req = format!(
+        "POST /v1/profile/voiceprint/reset HTTP/1.1\r\nHost: {endpoint}\r\n\
+         Authorization: Bearer {key}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes())?;
+    s.flush()?;
+    let buf = read_http_response(&mut s)?;
+    parse_voiceprint_reset_response(&buf).ok_or_else(|| io::Error::other("bad response"))
 }
 
 /// 头部里的 `Content-Length`（不区分大小写；没有 / 不合法 ⇒ `None`）。
@@ -302,6 +406,23 @@ fn content_length(head: &[u8]) -> Option<usize> {
             .then(|| v.trim().parse().ok())
             .flatten()
     })
+}
+
+fn parse_error_code(body: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(s) = v.get("error").and_then(|e| e.as_str()) {
+            return s.to_string();
+        }
+    }
+    let text = String::from_utf8_lossy(body).trim().to_string();
+    if !text.is_empty()
+        && text.len() <= 64
+        && !text.contains('<')
+        && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    {
+        return text;
+    }
+    String::new()
 }
 
 /// 解析 `/v1/status` 的 HTTP 响应：200 ⇒ 状态 JSON；其它 ⇒ 状态码 + 正文里的错误码。
@@ -320,11 +441,27 @@ fn parse_status_response(buf: &[u8]) -> Option<StatusCheck> {
             .then(|| serde_json::from_value(v).ok().map(StatusCheck::Ok))
             .flatten()
     } else {
-        let err = serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v.get("error")?.as_str().map(str::to_string))
-            .unwrap_or_default();
-        Some(StatusCheck::Rejected(code, err))
+        Some(StatusCheck::Rejected(code, parse_error_code(body)))
+    }
+}
+
+/// 解析 `POST /v1/profile/voiceprint/reset` 的 HTTP 响应。
+fn parse_voiceprint_reset_response(buf: &[u8]) -> Option<VoiceprintResetCheck> {
+    let code = status_code(buf)?;
+    let end = find_header_end(buf)?;
+    let mut body = &buf[end..];
+    if let Some(n) = content_length(&buf[..end]) {
+        body = &body[..n.min(body.len())];
+    }
+    if code == 200 {
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        if v.get("reset").and_then(|r| r.as_bool()) == Some(true) {
+            Some(VoiceprintResetCheck::Ok)
+        } else {
+            None
+        }
+    } else {
+        Some(VoiceprintResetCheck::Rejected(code, parse_error_code(body)))
     }
 }
 
@@ -345,6 +482,7 @@ fn status_code(b: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn http_status_parsing() {
@@ -360,10 +498,10 @@ mod tests {
         assert_eq!(find_header_end(b"HTTP/1.1 101\r\n"), None);
     }
 
-    /// FLASH-P3-C：`/v1/status` 响应解析（协议 §5.5 的样例原文）。
+    /// FLASH-P3-C / API.md §7.1：`/v1/status` 响应解析（含 protocol 与并发容量字段）。
     #[test]
     fn status_response_parsing() {
-        let body = r#"{"service":"flashasr","version":"0.1.0","protocol":1,"engine_online":true,"local_realtime_ready":true,"llm_configured":false,"paused":false}"#;
+        let body = r#"{"service":"flashasr","version":"0.1.0","protocol":1,"engine_online":true,"local_realtime_ready":true,"llm_configured":false,"paused":false,"max_sessions":8,"active_sessions":1,"free_sessions":7}"#;
         let ok = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -376,15 +514,25 @@ mod tests {
                 llm_configured: false,
                 paused: false,
                 version: "0.1.0".into(),
+                protocol: Some(1),
+                max_sessions: Some(8),
+                active_sessions: Some(1),
+                free_sessions: Some(7),
             }))
         );
-        // 没有 Content-Length（读到 EOF）、缺字段 ⇒ 默认值。
+        // 没有 Content-Length（读到 EOF）、缺字段 ⇒ 默认值 / None。
         let st = parse_status_response(
             b"HTTP/1.1 200 OK\r\n\r\n{\"llm_configured\":true,\"paused\":true}",
         );
-        assert!(
-            matches!(st, Some(StatusCheck::Ok(s)) if s.llm_configured && s.paused && !s.engine_online)
-        );
+        assert!(matches!(
+            st,
+            Some(StatusCheck::Ok(s))
+                if s.llm_configured
+                    && s.paused
+                    && !s.engine_online
+                    && s.protocol.is_none()
+                    && s.free_sessions.is_none()
+        ));
         // Content-Length 之后的多余字节不参与解析。
         assert!(matches!(
             parse_status_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}garbage"),
@@ -397,7 +545,11 @@ mod tests {
             Some(StatusCheck::Rejected(401, "InvalidKey".into()))
         );
         assert_eq!(
-            parse_status_response(b"HTTP/1.1 500 X\r\n\r\noops"),
+            parse_status_response(b"HTTP/1.1 500 X\r\n\r\nInvalidKey"),
+            Some(StatusCheck::Rejected(500, "InvalidKey".into()))
+        );
+        assert_eq!(
+            parse_status_response(b"HTTP/1.1 500 X\r\n\r\n<html>oops</html>"),
             Some(StatusCheck::Rejected(500, String::new()))
         );
         assert_eq!(parse_status_response(b"HTTP/1.1 200 OK\r\n\r\nnull"), None);
@@ -412,6 +564,44 @@ mod tests {
             Some(7)
         );
         assert_eq!(content_length(b"HTTP/1.1 200 OK\r\n"), None);
+    }
+
+    #[test]
+    fn voiceprint_reset_response_parsing() {
+        assert_eq!(
+            parse_voiceprint_reset_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"reset\":true}"
+            ),
+            Some(VoiceprintResetCheck::Ok)
+        );
+        assert_eq!(
+            parse_voiceprint_reset_response(b"HTTP/1.1 200 OK\r\n\r\n{\"reset\":false}"),
+            None
+        );
+        assert_eq!(
+            parse_voiceprint_reset_response(
+                b"HTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":\"KeyRevoked\"}"
+            ),
+            Some(VoiceprintResetCheck::Rejected(401, "KeyRevoked".into()))
+        );
+    }
+
+    #[test]
+    fn race_tcp_prefers_first_candidate_and_falls_back() {
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (ea, eb) = (
+            a.local_addr().unwrap().to_string(),
+            b.local_addr().unwrap().to_string(),
+        );
+        let t = Duration::from_secs(2);
+        let (_, ep, net) = race_tcp(&[(&ea, "lan"), (&eb, "wan")], t).unwrap();
+        assert_eq!((ep.as_str(), net), (ea.as_str(), "lan"));
+        drop(a);
+        let (_, ep, net) = race_tcp(&[(&ea, "lan"), (&eb, "wan")], t).unwrap();
+        assert_eq!((ep.as_str(), net), (eb.as_str(), "wan"));
+        drop(b);
+        assert!(race_tcp(&[(&ea, "lan"), (&eb, "wan")], t).is_err());
     }
 
     #[test]

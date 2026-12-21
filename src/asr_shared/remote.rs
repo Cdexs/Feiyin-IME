@@ -4,8 +4,9 @@
 //! - 设备代码：本机第一次配对时随机生成，之后固定（重新配对 / 换服务也沿用），服务端据此绑定 key。
 //! - 内网 / 外网：默认「自动」= 两个地址都试、内网优先（§8.3）。
 
+use ring::digest;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::pairing::{base32, normalize_key, random_bytes};
 /// 识别服务默认端口（TCP；连接码 / 手输地址没写端口时用）。FLASH-P3-A：原定义在服务端设置
@@ -33,10 +34,14 @@ pub struct RemotePairing {
     /// 服务端证书指纹（SHA-256 十六进制小写）。每次连接都比对（证书钉扎）。
     pub fingerprint: String,
     pub mode: NetMode,
-    /// 本机设备代码（首次生成后固定）。
+    /// 用户 ID（1～12 位英文字母开头的大小写字母+数字，跨终端共享词库与声纹的关联 ID）。
+    pub user_id: String,
+    /// 本机设备代码（首次生成后固定，最长 32 位非空白 ASCII）。
     pub device_id: String,
     /// 本机名称（空 ⇒ 取计算机名）。
     pub device_name: String,
+    /// 远程终端是否已通过首次配对绑定（收到 `terminal-paired` 或兼容存量老配置）。
+    pub bound: bool,
     /// FLASH-P3-B：连的是本机 flashasr（来自它写的本机配对文件，见 [`local_flashasr_pairing`]）。
     /// 是 ⇒ 每次用前重读那份文件（flashasr 重装 / 改端口后 key、地址、指纹会变）。
     pub local: bool,
@@ -52,6 +57,10 @@ pub enum PairError {
     MissingKey,
     /// 指纹不是 64 位十六进制。
     BadFingerprint,
+    /// 用户 ID 缺失或不符合 `^[A-Za-z][A-Za-z0-9]{0,11}$`。
+    InvalidUserId,
+    /// 配对码不是 6 位数字。
+    InvalidPairCode,
 }
 
 impl PairError {
@@ -61,8 +70,31 @@ impl PairError {
             Self::BadAddress => "bad_address",
             Self::MissingKey => "missing_key",
             Self::BadFingerprint => "bad_fingerprint",
+            Self::InvalidUserId => "invalid_user_id",
+            Self::InvalidPairCode => "invalid_pair_code",
         }
     }
+}
+
+/// API.md §3.3：1～12 位大小写字母 + 数字，且必须以英文字母开头（区分大小写）。
+pub fn is_valid_user_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 12
+        && b[0].is_ascii_alphabetic()
+        && b.iter().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// API.md §3.3：6 位数字配对码（`000000`～`999999`）。
+pub fn is_valid_pair_code(s: &str) -> bool {
+    let s = s.trim();
+    s.len() == 6 && s.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// API.md §3.3：最长 32 位非空白 ASCII 字符。
+pub fn is_valid_device_id(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|c| c.is_ascii_graphic())
 }
 
 /// 规整 `主机:端口`：去空白；没写端口补默认端口；IPv6 须带方括号。空串 ⇒ `Ok("")`。
@@ -140,6 +172,208 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 系统用户目录下的 `device_id` 备份文件路径（Windows: `%APPDATA%\feiyin-ime\device-id`，
+/// macOS: `~/Library/Application Support/feiyin-ime/device-id`）。
+pub fn device_id_backup_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("feiyin-ime").join("device-id"))
+}
+
+fn is_placeholder_serial(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "0"
+        || lower == "none"
+        || lower == "default string"
+        || lower == "system serial number"
+        || lower.contains("to be filled")
+        || lower.contains("o.e.m.")
+}
+
+fn hash_device_seed_32(seed: &str) -> String {
+    let d = digest::digest(&digest::SHA256, seed.as_bytes());
+    d.as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 基于本机 CPU + 主板序列号生成稳定的 32 位十六进制 `device_id`（取不到硬件序列号返回 `None`）。
+pub fn hardware_device_id() -> Option<String> {
+    static HW_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HW_ID.get_or_init(read_hardware_device_id).clone()
+}
+
+#[cfg(target_os = "windows")]
+fn read_hardware_device_id() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ProcessorId); \
+             $mb=(Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty SerialNumber); \
+             $guid=(Get-ItemPropertyValue 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography' -Name MachineGuid -ErrorAction SilentlyContinue); \
+             Write-Output \"$cpu|$mb|$guid\"",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = raw.trim().split('|').collect();
+    let cpu = parts
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !is_placeholder_serial(s))
+        .unwrap_or("");
+    let mb = parts
+        .get(1)
+        .map(|s| s.trim())
+        .filter(|s| !is_placeholder_serial(s))
+        .unwrap_or("");
+    let guid = parts
+        .get(2)
+        .map(|s| s.trim())
+        .filter(|s| !is_placeholder_serial(s))
+        .unwrap_or("");
+    if cpu.is_empty() && mb.is_empty() && guid.is_empty() {
+        return None;
+    }
+    let seed = if !cpu.is_empty() && !mb.is_empty() {
+        format!("feiyin:cpu={cpu}|mb={mb}")
+    } else {
+        format!("feiyin:cpu={cpu}|mb={mb}|guid={guid}")
+    };
+    Some(hash_device_seed_32(&seed))
+}
+
+#[cfg(target_os = "macos")]
+fn read_hardware_device_id() -> Option<String> {
+    let ioreg = std::process::Command::new("ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let extract = |key: &str| -> String {
+        ioreg
+            .lines()
+            .find_map(|line| {
+                if line.contains(key) {
+                    line.split('=').nth(1).map(|v| {
+                        v.trim()
+                            .trim_matches('"')
+                            .trim()
+                            .to_string()
+                    })
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !is_placeholder_serial(s))
+            .unwrap_or_default()
+    };
+    let serial = extract("IOPlatformSerialNumber");
+    let uuid = extract("IOPlatformUUID");
+    let cpu = std::process::Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if serial.is_empty() && uuid.is_empty() {
+        return None;
+    }
+    Some(hash_device_seed_32(&format!(
+        "feiyin:cpu={cpu}|mb={serial}|uuid={uuid}"
+    )))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn read_hardware_device_id() -> Option<String> {
+    let board = std::fs::read_to_string("/sys/class/dmi/id/board_serial")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !is_placeholder_serial(s))
+        .unwrap_or_default();
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !is_placeholder_serial(s))
+        .unwrap_or_default();
+    if board.is_empty() && machine_id.is_empty() {
+        return None;
+    }
+    Some(hash_device_seed_32(&format!(
+        "feiyin:board={board}|mid={machine_id}"
+    )))
+}
+
+fn read_device_id_backup(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    is_valid_device_id(trimmed).then(|| trimmed.to_string())
+}
+
+fn write_device_id_backup(path: &Path, id: &str) {
+    if !is_valid_device_id(id) {
+        return;
+    }
+    if read_device_id_backup(path).as_deref() == Some(id.trim()) {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = super::write_atomic(path, id.trim().as_bytes()) {
+        log::warn!("write device_id backup failed ({path:?}): {e}");
+    }
+}
+
+/// 解析/持久化设备 ID（可测纯依赖注入版本）：
+/// 1) 保留既有合法 `existing`（防止已绑定终端升级后 `DeviceMismatch`），同时补写备份；
+/// 2) 否则尝试读取系统用户目录备份；
+/// 3) 否则基于 CPU+主板序列号生成 32 位 hex（硬件信息全不可用再回退随机 16 位 base32），并写入备份。
+pub fn resolve_device_id_with(
+    existing: &str,
+    backup_path: Option<&Path>,
+    hardware_fn: impl FnOnce() -> Option<String>,
+) -> std::io::Result<String> {
+    let existing = existing.trim();
+    if is_valid_device_id(existing) {
+        if let Some(bp) = backup_path {
+            write_device_id_backup(bp, existing);
+        }
+        return Ok(existing.to_string());
+    }
+    if let Some(bp) = backup_path {
+        if let Some(saved) = read_device_id_backup(bp) {
+            return Ok(saved);
+        }
+    }
+    let id = match hardware_fn().filter(|s| is_valid_device_id(s)) {
+        Some(hw) => hw,
+        None => base32(&random_bytes::<10>()?).to_lowercase(),
+    };
+    if let Some(bp) = backup_path {
+        write_device_id_backup(bp, &id);
+    }
+    Ok(id)
+}
+
+#[derive(Debug)]
+pub enum LocalUseError {
+    NoLocal,
+    InvalidUserId,
+    Io(std::io::Error),
+}
+
 impl RemotePairing {
     pub fn path() -> PathBuf {
         super::data_dir().join("asr-remote.json")
@@ -154,12 +388,8 @@ impl RemotePairing {
 
     /// 录音前取配对。FLASH-P3-B 起：配的是本机 flashasr ⇒ 按本机配对文件刷新地址 / key / 指纹
     ///（flashasr 重装 / 改端口后会变）。其余原样。
-    ///
-    /// FLASH-P3-C（Gavin 10-30：「如果发现本机有 Flash ASR 服务，不要自动连接，要让用户确认再连接」）：
-    /// 删除 P3-B「没配过 ⇒ 有本机配对文件就自动连」—— 没配过 ⇒ 原样返回（录音报「还没配对」），
-    /// 连本机只走用户确认后的 [`Self::use_local`]（向导「使用」/ 语音页「改用本机」）。
     pub fn load_for_use() -> Self {
-        let cur = Self::load();
+        let mut cur = Self::load();
         if !cur.local {
             return cur;
         }
@@ -171,7 +401,14 @@ impl RemotePairing {
                 log::info!("FLASH-P3-B: refreshed local flashasr pairing ({})", p.lan);
                 p
             }
-            Ok(None) => cur,
+            Ok(None) => {
+                if cur.device_id.is_empty() {
+                    if let Ok(adopted) = cur.clone().adopt_identity(&cur) {
+                        cur = adopted;
+                    }
+                }
+                cur
+            }
             Err(e) => {
                 log::warn!("FLASH-P3-B: adopt identity failed: {e}");
                 cur
@@ -179,8 +416,7 @@ impl RemotePairing {
         }
     }
 
-    /// FLASH-P3-C：已确认连本机（`self.local`）时，按本机配对文件算出刷新后的配对；不用刷新
-    ///（不是本机 / 本机文件没了 / 地址 key 指纹都没变）⇒ `Ok(None)`。纯函数，不读写文件。
+    /// FLASH-P3-C：已确认连本机（`self.local`）时，按本机配对文件算出刷新后的配对；不用刷新 ⇒ `Ok(None)`。
     fn refreshed_local(&self, local: Option<Self>) -> std::io::Result<Option<Self>> {
         let Some(local) = local.filter(|_| self.local) else {
             return Ok(None);
@@ -191,38 +427,73 @@ impl RemotePairing {
         Ok(Some(local.adopt_identity(self)?.into_local()))
     }
 
-    /// FLASH-P3-C：用户**确认**连本机 flashasr（向导「使用」/ 语音页「改用本机」）：读本机配对文件，
-    /// 沿用本机设备代码 / 名称，记为本机（只走内网）并落盘 —— 不管之前配的是哪台电脑。本机没装 ⇒ `Ok(None)`。
-    pub fn use_local() -> std::io::Result<Option<Self>> {
+    /// FLASH-P3-C + API.md §3.3/§3.4：用户确认连本机 flashasr，保存用户填写的 `user_id` 并记为本机。
+    pub fn use_local_with_user_id(
+        user_id: &str,
+        device_name: Option<&str>,
+    ) -> Result<Self, LocalUseError> {
+        let uid = user_id.trim();
+        if !is_valid_user_id(uid) {
+            return Err(LocalUseError::InvalidUserId);
+        }
         let Some(local) = local_flashasr_pairing() else {
-            return Ok(None);
+            return Err(LocalUseError::NoLocal);
         };
-        let p = local.adopt_identity(&Self::load())?.into_local();
-        p.save()?;
-        log::info!("FLASH-P3-C: user confirmed local flashasr ({})", p.lan);
-        Ok(Some(p))
+        let old = Self::load();
+        let mut p = local
+            .adopt_identity(&old)
+            .map_err(LocalUseError::Io)?
+            .into_local();
+        p.user_id = uid.to_string();
+        if let Some(name) = device_name {
+            p.device_name = name.trim().to_string();
+        }
+        p.bound = true;
+        p.save().map_err(LocalUseError::Io)?;
+        log::info!(
+            "FLASH-P3-C: user confirmed local flashasr ({}, user_id={})",
+            p.lan,
+            p.user_id
+        );
+        Ok(p)
     }
 
-    /// 标记为「本机 flashasr」：本机地址固定回环，只走内网。
+    /// 标记为「本机 flashasr」：本机地址固定回环，只走内网，免配对码。
     fn into_local(mut self) -> Self {
         self.local = true;
         self.mode = NetMode::Lan;
+        self.bound = true;
         self
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        super::write_atomic(&Self::path(), &bytes)
+        super::write_atomic(&Self::path(), &bytes)?;
+        #[cfg(not(test))]
+        if let Some(bp) = device_id_backup_path() {
+            write_device_id_backup(&bp, &self.device_id);
+        }
+        Ok(())
     }
 
-    /// 配齐了才能连：有地址、有 key、有指纹。
-    pub fn is_paired(&self) -> bool {
+    /// 连接码 / 手动配对的基础连接信息是否齐全（含地址、key、指纹；尚未判 `user_id`）。
+    pub fn has_endpoint_credentials(&self) -> bool {
         (!self.lan.is_empty() || !self.wan.is_empty())
             && !self.key.is_empty()
             && !self.fingerprint.is_empty()
     }
 
-    /// 解析连接码（二维码的文字版，§8.2）。只填地址 / key / 指纹，模式与本机身份由调用方保留。
+    /// 老版本升级迁移判定：已有连接凭据但缺合法 `user_id`（提示用户补充，避免直接发空串锁 IP）。
+    pub fn has_legacy_credentials(&self) -> bool {
+        self.has_endpoint_credentials() && !is_valid_user_id(&self.user_id)
+    }
+
+    /// 配齐了才能连：有地址、有 key、有指纹、且有合法 `user_id`。
+    pub fn is_paired(&self) -> bool {
+        self.has_endpoint_credentials() && is_valid_user_id(&self.user_id)
+    }
+
+    /// 解析连接码（二维码的文字版，API.md §3.1）。只填地址 / key / 指纹，模式与本机身份由调用方保留。
     pub fn from_pair_uri(code: &str) -> Result<Self, PairError> {
         let query = code
             .trim()
@@ -252,7 +523,7 @@ impl RemotePairing {
         Ok(p)
     }
 
-    /// 手输：内网 / 外网地址至少一个，key 必填，指纹可空（空 = 第一次连接时让用户确认，§8.5）。
+    /// 手输：内网 / 外网地址至少一个，key 必填，指纹可空（空 = 第一次连接时让用户确认）。
     pub fn manual(lan: &str, wan: &str, key: &str, fingerprint: &str) -> Result<Self, PairError> {
         Self {
             lan: lan.to_string(),
@@ -264,7 +535,7 @@ impl RemotePairing {
         .validated()
     }
 
-    /// 指纹为空时保持为空（手输、待首次确认）；连接码必带指纹，由 `is_paired` 兜住。
+    /// 指纹为空时保持为空（手输、待首次确认）；连接码必带指纹，由 `is_paired` / `has_endpoint_credentials` 兜住。
     fn validated(mut self) -> Result<Self, PairError> {
         self.lan = normalize_endpoint(&self.lan)?;
         self.wan = normalize_endpoint(&self.wan)?;
@@ -281,15 +552,23 @@ impl RemotePairing {
         Ok(self)
     }
 
-    /// 新配对信息落盘：沿用旧文件里的本机设备代码 / 名称 / 内外网模式；设备代码没有就生成。
+    /// 新配对信息继承本机设备代码 / 名称 / 内外网模式 / 既有 user_id（若新版未指定）。
     pub fn adopt_identity(mut self, old: &Self) -> std::io::Result<Self> {
-        self.device_id = if old.device_id.is_empty() {
-            base32(&random_bytes::<10>()?).to_lowercase()
+        let backup = if cfg!(test) {
+            None
         } else {
-            old.device_id.clone()
+            device_id_backup_path()
         };
+        self.device_id = resolve_device_id_with(
+            &old.device_id,
+            backup.as_deref(),
+            hardware_device_id,
+        )?;
         self.device_name = old.device_name.clone();
         self.mode = old.mode;
+        if self.user_id.is_empty() && is_valid_user_id(&old.user_id) {
+            self.user_id = old.user_id.clone();
+        }
         Ok(self)
     }
 
@@ -338,7 +617,7 @@ fn read_computer_name() -> String {
         .unwrap_or_else(|| "Feiyin".to_string())
 }
 
-/// FLASH-P3-B：本机 flashasr 写的本机配对文件（协议 §1.5）：`<用户配置目录>/flashasr/local-pairing.json`。
+/// FLASH-P3-B：本机 flashasr 写的本机配对文件（API.md §3.4）：`<用户配置目录>/flashasr/local-pairing.json`。
 pub fn local_flashasr_pairing_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("flashasr").join("local-pairing.json"))
 }
@@ -355,11 +634,6 @@ fn parse_local_pairing(bytes: &[u8]) -> Option<RemotePairing> {
 }
 
 /// FLASH-P3-C：「连接能不能用」（首次连接向导弹不弹的判据；由现状推导，不新增配置项）。
-/// - 直连阿里（`fun_asr_realtime`）：填了 API Key ⇒ 可用；
-/// - 连 flashasr（`feiyin_server`）：已配对（含用户确认过的本机）⇒ 可用。
-///   本机装了 flashasr 但用户还没确认 **不算**（Gavin 10-30：不自动连，要让用户确认）⇒ 弹向导，由向导显示
-///   「已检测到本机的 flashasr」让用户点「使用」；
-/// - 其余取值（加载时已迁移，正常不会出现）⇒ 不可用。
 pub fn connection_ready(asr_model: &str, asr_api_key: &str, remote_paired: bool) -> bool {
     match asr_model {
         "fun_asr_realtime" => !asr_api_key.trim().is_empty(),
@@ -384,6 +658,54 @@ mod tests {
     const FP: &str = "ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01";
 
     #[test]
+    fn user_id_and_pair_code_validation() {
+        for good in ["a", "Gavin01", "A12345678901", "User9"] {
+            assert!(is_valid_user_id(good), "expected valid user_id: {good}");
+        }
+        for bad in ["", "1abc", "Gavin-01", "Gavin_01", "用户01", "Abcdefghijklm", "a b"] {
+            assert!(!is_valid_user_id(bad), "expected invalid user_id: {bad}");
+        }
+        for good in ["000000", "482910", " 999999 "] {
+            assert!(is_valid_pair_code(good), "expected valid pair_code: {good}");
+        }
+        for bad in ["", "12345", "1234567", "12345a", "abcdef"] {
+            assert!(!is_valid_pair_code(bad), "expected invalid pair_code: {bad}");
+        }
+        assert!(is_valid_device_id(&"a".repeat(32)));
+        assert!(!is_valid_device_id(&"a".repeat(33)));
+        assert!(!is_valid_device_id("bad id"));
+    }
+
+    #[test]
+    fn device_id_backup_and_hardware_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "feiyin-devid-test-{}-{}",
+            std::process::id(),
+            super::super::now_ts()
+        ));
+        let backup = dir.join("device-id");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. 全新生成（硬件回调提供 32 位 hex）⇒ 返回硬件 ID 并写入备份
+        let id = resolve_device_id_with("", Some(&backup), || Some("deadbeef".repeat(4))).unwrap();
+        assert_eq!(id, "deadbeef".repeat(4));
+        assert!(is_valid_device_id(&id));
+        assert_eq!(read_device_id_backup(&backup).as_deref(), Some(id.as_str()));
+
+        // 2. 重装后本地 existing 为空，备份还在 ⇒ 从备份恢复（不再换号）
+        let restored = resolve_device_id_with("", Some(&backup), || Some("other".repeat(4))).unwrap();
+        assert_eq!(restored, id);
+
+        // 3. 存量老配置已有 16 位合法 existing ⇒ 原样保留（不触发 DeviceMismatch）并覆盖同步备份
+        let legacy = "abc1234567890def";
+        let kept = resolve_device_id_with(legacy, Some(&backup), || Some("new".repeat(8))).unwrap();
+        assert_eq!(kept, legacy);
+        assert_eq!(read_device_id_backup(&backup).as_deref(), Some(legacy));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pair_uri_round_trip_with_server_format() {
         let uri = super::super::pairing::pair_uri(
             "192.168.1.5:7860",
@@ -391,12 +713,17 @@ mod tests {
             "ABCD-efgh",
             FP,
         );
-        let p = RemotePairing::from_pair_uri(&format!("  {uri}\n")).unwrap();
+        let mut p = RemotePairing::from_pair_uri(&format!("  {uri}\n")).unwrap();
         assert_eq!(p.lan, "192.168.1.5:7860");
         assert_eq!(p.wan, "asr.example.com:17860");
         assert_eq!(p.key, "ABCDEFGH");
         assert_eq!(p.fingerprint, FP);
+        assert!(p.has_endpoint_credentials());
+        assert!(!p.is_paired(), "缺 user_id 时未完整配对");
+        assert!(p.has_legacy_credentials());
+        p.user_id = "Gavin01".into();
         assert!(p.is_paired());
+        assert!(!p.has_legacy_credentials());
     }
 
     #[test]
@@ -445,8 +772,10 @@ mod tests {
         assert_eq!(p.key, "K1");
         assert!(p.fingerprint.is_empty());
         assert!(!p.is_paired(), "没确认指纹不能连");
-        let p = RemotePairing::manual("10.0.0.2", "", "k", &FP.to_uppercase()).unwrap();
+        let mut p = RemotePairing::manual("10.0.0.2", "", "k", &FP.to_uppercase()).unwrap();
         assert_eq!(p.fingerprint, FP);
+        p.user_id = "Demo01".into();
+        assert!(p.is_paired());
         assert_eq!(
             RemotePairing::manual("", "", "k", ""),
             Err(PairError::BadAddress)
@@ -460,13 +789,15 @@ mod tests {
             .clone()
             .adopt_identity(&RemotePairing::default())
             .unwrap();
-        assert_eq!(first.device_id.len(), 16);
+        assert!(is_valid_device_id(&first.device_id));
         let mut old = first.clone();
         old.mode = NetMode::Wan;
         old.device_name = "书房".into();
+        old.user_id = "Gavin01".into();
         let again = fresh.adopt_identity(&old).unwrap();
         assert_eq!(again.device_id, first.device_id, "重新配对沿用设备代码");
         assert_eq!(again.device_name, "书房");
+        assert_eq!(again.user_id, "Gavin01");
         assert_eq!(again.candidates(), vec![("a.com:7860", "wan")]);
         let mut auto = again;
         auto.mode = NetMode::Auto;
@@ -479,13 +810,10 @@ mod tests {
     /// FLASH-P3-C：连接可用判定（向导弹不弹）。
     #[test]
     fn connection_ready_rules() {
-        // 直连阿里：只看 Key（配对不相干）。
         assert!(connection_ready("fun_asr_realtime", "sk-1", false));
         assert!(!connection_ready("fun_asr_realtime", "  ", true));
-        // 连 flashasr：只认已配对（本机 flashasr 没经用户确认不算，见 connection_ready_now 只读 asr-remote.json）；Key 不相干。
         assert!(connection_ready("feiyin_server", "", true));
         assert!(!connection_ready("feiyin_server", "sk-1", false));
-        // 不认识的取值 ⇒ 不可用。
         assert!(!connection_ready("performance", "sk-1", true));
     }
 
@@ -495,38 +823,35 @@ mod tests {
             .unwrap()
             .into_local();
         assert!(p.local);
+        assert!(p.bound);
         assert_eq!(p.mode, NetMode::Lan);
     }
 
-    /// FLASH-P3-C：录音前刷新只对「用户已确认的本机」生效；没配过 / 配的是别的电脑 ⇒ 不碰本机文件（不自动连）。
+    /// FLASH-P3-C：录音前刷新只对「用户已确认的本机」生效。
     #[test]
     fn refreshed_local_only_for_confirmed_local() {
         let local_file = RemotePairing::manual("127.0.0.1:7861", "", "NEWKEY", FP).unwrap();
-        // 没配过：有本机配对文件也不自动连。
         let none = RemotePairing::default();
         assert_eq!(
             none.refreshed_local(Some(local_file.clone())).unwrap(),
             None
         );
-        // 配的是另一台电脑：不动。
         let remote = RemotePairing::manual("10.0.0.2", "", "k", FP).unwrap();
         assert_eq!(
             remote.refreshed_local(Some(local_file.clone())).unwrap(),
             None
         );
-        // 已确认本机、文件没变：不用刷新。
         let mut confirmed = local_file
             .clone()
             .adopt_identity(&RemotePairing::default())
             .unwrap()
             .into_local();
+        confirmed.user_id = "Gavin01".into();
         assert_eq!(
             confirmed.refreshed_local(Some(local_file.clone())).unwrap(),
             None
         );
-        // 已确认本机、本机文件没了：原样（不清空）。
         assert_eq!(confirmed.refreshed_local(None).unwrap(), None);
-        // 已确认本机、flashasr 改了端口 / key：按文件刷新，沿用设备代码与名称，仍记为本机。
         confirmed.device_name = "书房".into();
         let moved = RemotePairing::manual("127.0.0.1:7999", "", "OTHER", FP).unwrap();
         let p = confirmed.refreshed_local(Some(moved)).unwrap().unwrap();
@@ -534,6 +859,7 @@ mod tests {
         assert_eq!(p.key, "OTHER");
         assert_eq!(p.device_id, confirmed.device_id);
         assert_eq!(p.device_name, "书房");
+        assert_eq!(p.user_id, "Gavin01");
         assert!(p.local);
         assert_eq!(p.mode, NetMode::Lan);
     }
@@ -545,9 +871,12 @@ mod tests {
         let json = format!(
             r#"{{"terminal_id":"t1","uri":"flash-asr://pair?v=1&lan=127.0.0.1:7861&key=ABCD-EFGH&fp={fp}","port":7861}}"#
         );
-        let p = parse_local_pairing(json.as_bytes()).expect("应能解析");
+        let mut p = parse_local_pairing(json.as_bytes()).expect("应能解析");
         assert_eq!(p.lan, "127.0.0.1:7861");
         assert_eq!(p.key, "ABCDEFGH");
+        assert!(p.has_endpoint_credentials());
+        assert!(!p.is_paired());
+        p.user_id = "Gavin01".into();
         assert!(p.is_paired());
         assert!(parse_local_pairing(b"{}").is_none());
         assert!(parse_local_pairing(b"garbage").is_none());

@@ -1,7 +1,5 @@
-// ASR-SERVER-491 S8：语音页「自家识别服务」档位的配对卡片（设计 §8.2 / §8.3 / §8.5）。
-// 两种配对：粘贴连接码（自带证书指纹）/ 手动输入（先取回对方指纹让用户核对一次，同 SSH 首次连接）。
-// 配对信息存 asr-remote.json（不进 config.toml），后端命令见 src-tauri/src/asr_server.rs。
-// FLASH-P3-C：显示连的是「本机」flashasr 还是另一台电脑；本机装了 flashasr 时可一键改用本机。
+// ASR-SERVER-491 S8：语音页「flashasr 识别服务」配对面板。
+// API.md v0.1.0：强制要求 user_id（无预填）+ 远程终端 6 位配对码 + 即时 pair-terminal 绑定 + 声纹清空。
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -9,10 +7,13 @@ type NetMode = 'auto' | 'lan' | 'wan';
 
 export interface RemoteView {
   paired: boolean;
+  bound?: boolean;
+  needs_user_id?: boolean;
   lan: string;
   wan: string;
   fingerprint: string;
   mode: NetMode;
+  user_id?: string;
   device_name: string;
   computer_name: string;
   /** FLASH-P3-C：连的是本机 flashasr。 */
@@ -24,11 +25,22 @@ interface Probed {
   endpoint: string;
 }
 
+interface TestResultView {
+  net: string;
+  ms: number;
+  max_sessions?: number | null;
+  active_sessions?: number | null;
+  free_sessions?: number | null;
+}
+
 interface Props {
   t: Record<string, string>;
   /** 配对状态变化（语音页离开时据此决定是否回落档位）。 */
   onPairedChange: (paired: boolean) => void;
 }
+
+export const USER_ID_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,11}$/;
+export const PAIR_CODE_PATTERN = /^\d{6}$/;
 
 /** 指纹每 4 位一组，方便与对方窗口逐段核对。 */
 export function formatFingerprint(fp: string): string {
@@ -42,6 +54,14 @@ export function errorText(t: Record<string, string>, code: string): string {
     case 'bad_address': return t.feiyin_err_bad_address;
     case 'missing_key': return t.feiyin_err_missing_key;
     case 'bad_fingerprint': return t.feiyin_err_bad_fingerprint;
+    case 'invalid_user_id':
+    case 'InvalidUserId': return t.feiyin_err_invalid_user_id;
+    case 'invalid_pair_code':
+    case 'InvalidPairCode': return t.feiyin_err_invalid_pair_code;
+    case 'UserMismatch': return t.feiyin_err_user_mismatch;
+    case 'MissingDeviceInfo': return t.feiyin_err_device_info;
+    case 'DeviceMismatch': return t.feiyin_err_device_mismatch;
+    case 'protocol_mismatch': return t.feiyin_err_protocol_mismatch;
     case 'unreachable': return t.feiyin_err_unreachable;
     case 'fingerprint_mismatch': return t.feiyin_err_fingerprint_mismatch;
     case 'InvalidKey':
@@ -58,6 +78,9 @@ const FeiyinServerPairing: React.FC<Props> = ({ t, onPairedChange }) => {
   const [view, setView] = useState<RemoteView | null>(null);
   const [repairing, setRepairing] = useState(false);
   const [tab, setTab] = useState<'code' | 'manual'>('code');
+  // 按要求 user_id 绝不预填，直接留空让用户输入
+  const [userId, setUserId] = useState('');
+  const [pairCode, setPairCode] = useState('');
   const [code, setCode] = useState('');
   const [lan, setLan] = useState('');
   const [wan, setWan] = useState('');
@@ -66,7 +89,9 @@ const FeiyinServerPairing: React.FC<Props> = ({ t, onPairedChange }) => {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [deviceName, setDeviceName] = useState('');
-  const [testMsg, setTestMsg] = useState('');
+  const [statusNotice, setStatusNotice] = useState('');
+  const [copiedUid, setCopiedUid] = useState(false);
+  const [confirmVoiceprintReset, setConfirmVoiceprintReset] = useState(false);
   // FLASH-P3-C：本机是否装了 flashasr（装了且当前连的不是本机 ⇒ 显示「改用本机」）。
   const [localAvailable, setLocalAvailable] = useState(false);
 
@@ -100,40 +125,119 @@ const FeiyinServerPairing: React.FC<Props> = ({ t, onPairedChange }) => {
     apply(v);
     setRepairing(false);
     setCode('');
+    setPairCode('');
+    setUserId('');
     setKey('');
     setProbed(null);
-    setTestMsg('');
+    setStatusNotice('');
   };
 
-  const pairWithCode = () => run(async () => {
-    finishPairing(await invoke<RemoteView>('asr_remote_pair_code', { code }));
-  });
+  const validateUserIdBeforeCall = (): string | null => {
+    const uid = userId.trim();
+    if (!USER_ID_PATTERN.test(uid)) {
+      setErr('invalid_user_id');
+      return null;
+    }
+    return uid;
+  };
 
-  const probe = () => run(async () => {
-    setProbed(await invoke<Probed>('asr_remote_probe', { lan, wan, key }));
-  });
+  const pairWithCode = () => {
+    const uid = validateUserIdBeforeCall();
+    if (!uid) return;
+    const pcode = pairCode.trim();
+    if (!PAIR_CODE_PATTERN.test(pcode)) {
+      setErr('invalid_pair_code');
+      return;
+    }
+    run(async () => {
+      finishPairing(await invoke<RemoteView>('asr_remote_pair_code', {
+        code,
+        userId: uid,
+        pairCode: pcode,
+      }));
+    });
+  };
 
-  const confirmManual = () => run(async () => {
-    finishPairing(await invoke<RemoteView>('asr_remote_pair_manual', {
-      lan, wan, key, fingerprint: probed!.fingerprint,
-    }));
-  });
+  const probe = () => {
+    const uid = validateUserIdBeforeCall();
+    if (!uid) return;
+    const pcode = pairCode.trim();
+    if (!PAIR_CODE_PATTERN.test(pcode)) {
+      setErr('invalid_pair_code');
+      return;
+    }
+    run(async () => {
+      setProbed(await invoke<Probed>('asr_remote_probe', { lan, wan, key }));
+    });
+  };
+
+  const confirmManual = () => {
+    const uid = validateUserIdBeforeCall();
+    if (!uid) return;
+    const pcode = pairCode.trim();
+    if (!PAIR_CODE_PATTERN.test(pcode)) {
+      setErr('invalid_pair_code');
+      return;
+    }
+    run(async () => {
+      finishPairing(await invoke<RemoteView>('asr_remote_pair_manual', {
+        lan,
+        wan,
+        key,
+        fingerprint: probed!.fingerprint,
+        userId: uid,
+        pairCode: pcode,
+      }));
+    });
+  };
 
   const update = (mode: NetMode, name: string) => run(async () => {
     apply(await invoke<RemoteView>('asr_remote_update', { mode, deviceName: name }));
   });
 
   const test = () => run(async () => {
-    setTestMsg('');
-    const r = await invoke<{ net: string; ms: number }>('asr_remote_test');
+    setStatusNotice('');
+    const r = await invoke<TestResultView>('asr_remote_test');
     const net = view?.local ? t.feiyin_local : r.net === 'lan' ? t.asr_net_lan : t.asr_net_wan;
-    setTestMsg(t.feiyin_test_ok.replace('{net}', net).replace('{ms}', String(r.ms)));
+    if (typeof r.free_sessions === 'number' && typeof r.max_sessions === 'number') {
+      setStatusNotice(
+        t.feiyin_test_ok_cap
+          .replace('{net}', net)
+          .replace('{ms}', String(r.ms))
+          .replace('{free}', String(r.free_sessions))
+          .replace('{max}', String(r.max_sessions))
+      );
+    } else {
+      setStatusNotice(t.feiyin_test_ok.replace('{net}', net).replace('{ms}', String(r.ms)));
+    }
   });
 
-  // FLASH-P3-C：改用本机 flashasr（不管之前配的是哪台电脑）。
-  const switchToLocal = () => run(async () => {
-    finishPairing(await invoke<RemoteView>('asr_local_use'));
+  // FLASH-P3-C：改用本机 flashasr（免配对码，但仍要求用户 ID）。
+  const switchToLocal = () => {
+    const uid = validateUserIdBeforeCall();
+    if (!uid) return;
+    run(async () => {
+      finishPairing(await invoke<RemoteView>('asr_local_use', { userId: uid }));
+    });
+  };
+
+  const handleResetVoiceprint = () => run(async () => {
+    setStatusNotice('');
+    await invoke('asr_reset_voiceprint');
+    setConfirmVoiceprintReset(false);
+    setStatusNotice(t.feiyin_voiceprint_reset_ok);
   });
+
+  const handleCopyUserId = async () => {
+    if (!view?.user_id) return;
+    try {
+      await navigator.clipboard?.writeText(view.user_id);
+      setCopiedUid(true);
+      setTimeout(() => setCopiedUid(false), 1800);
+    } catch {
+      // Clipboard API unavailable in non-DOM/restricted context
+    }
+  };
 
   if (!view) return null;
   const showForm = !view.paired || repairing;
@@ -145,214 +249,375 @@ const FeiyinServerPairing: React.FC<Props> = ({ t, onPairedChange }) => {
     ['wan', t.feiyin_net_wan],
   ];
 
+  const userIdField = (
+    <div className="feiyin-identity-card">
+      <label className="feiyin-field-label" htmlFor="feiyin-user-id-input">
+        {t.feiyin_user_id}
+      </label>
+      <input
+        id="feiyin-user-id-input"
+        className="input"
+        value={userId}
+        maxLength={12}
+        autoComplete="off"
+        placeholder={t.feiyin_user_id_placeholder}
+        aria-label={t.feiyin_user_id}
+        onChange={(e) => setUserId(e.target.value)}
+      />
+      <p className="feiyin-field-hint">{t.feiyin_user_id_hint}</p>
+    </div>
+  );
+
+  const pairCodeField = (
+    <div className="feiyin-field">
+      <label className="feiyin-field-label" htmlFor="feiyin-pair-code-input">
+        {t.feiyin_pair_code}
+      </label>
+      <input
+        id="feiyin-pair-code-input"
+        className="input feiyin-paircode-input"
+        inputMode="numeric"
+        maxLength={6}
+        autoComplete="off"
+        value={pairCode}
+        placeholder={t.feiyin_pair_code_placeholder}
+        aria-label={t.feiyin_pair_code}
+        onChange={(e) => setPairCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+      />
+      <p className="feiyin-field-hint">{t.feiyin_pair_code_hint}</p>
+    </div>
+  );
+
   return (
-    <div className="qwen3-section" style={{ marginTop: '16px' }}>
+    <div className="feiyin-panel">
       {!showForm && (
         <>
-          <div className="form-group">
-            {/* FLASH-P3-C：连的是本机 flashasr 还是另一台电脑（另一台显示它的内网 / 外网地址） */}
-            <span className="form-label">{view.local ? t.feiyin_local_paired : t.feiyin_remote_paired}</span>
-            {!view.local && (
-              <p className="form-hint" style={{ wordBreak: 'break-all' }}>
-                {view.lan && <>{t.feiyin_lan}{t.asr_colon}{view.lan}<br /></>}
-                {view.wan && <>{t.feiyin_wan}{t.asr_colon}{view.wan}<br /></>}
-                {t.asr_fingerprint}{t.asr_colon}<code>{formatFingerprint(view.fingerprint)}</code>
-              </p>
+          <div className="feiyin-status-banner">
+            <div className="feiyin-status-main">
+              <span className="feiyin-status-dot" />
+              <span className="feiyin-status-title">
+                {view.local ? t.feiyin_local_paired : t.feiyin_remote_paired}
+              </span>
+              <span className="feiyin-status-badge">{t.feiyin_paired}</span>
+            </div>
+
+            {view.user_id && (
+              <div className="feiyin-userid-chip">
+                <span>{t.feiyin_user_id}{t.asr_colon}</span>
+                <span className="feiyin-userid-value" data-testid="paired-user-id">{view.user_id}</span>
+                <button
+                  type="button"
+                  className="feiyin-copy-btn"
+                  onClick={handleCopyUserId}
+                >
+                  {copiedUid ? t.feiyin_copied_user_id : t.feiyin_copy_user_id}
+                </button>
+              </div>
             )}
           </div>
 
-          {/* FLASH-P3-C：本机 flashasr 固定走回环地址，不需要选内网 / 外网 */}
-          {!view.local && <div className="form-group" style={{ marginTop: '12px' }}>
-            <span className="form-label">{t.feiyin_net_mode}</span>
-            <div className="radio-group" style={{ marginTop: '8px' }}>
-              {netOptions.map(([m, label]) => (
-                <label key={m} className={`radio-card ${view.mode === m ? 'active' : ''}`}>
-                  <input
-                    type="radio"
-                    name="feiyin_net_mode"
-                    checked={view.mode === m}
-                    onChange={() => update(m, deviceName)}
-                    className="radio-input"
-                  />
-                  <span className="custom-radio"></span>
-                  <div className="radio-content">
-                    <span className="radio-title">{label}</span>
-                  </div>
-                </label>
-              ))}
+          {view.needs_user_id && (
+            <div className="feiyin-alert feiyin-alert-warn" role="status">
+              {t.feiyin_legacy_upgrade_hint}
             </div>
-          </div>}
+          )}
 
-          <div className="form-group" style={{ marginTop: '12px' }}>
-            <span className="form-label">{t.feiyin_device_name}</span>
+          {!view.local && (
+            <div className="feiyin-meta-grid">
+              {view.lan && (
+                <div className="feiyin-meta-item">
+                  <span className="feiyin-meta-label">{t.feiyin_lan}</span>
+                  <span className="feiyin-meta-value">{view.lan}</span>
+                </div>
+              )}
+              {view.wan && (
+                <div className="feiyin-meta-item">
+                  <span className="feiyin-meta-label">{t.feiyin_wan}</span>
+                  <span className="feiyin-meta-value">{view.wan}</span>
+                </div>
+              )}
+              {view.fingerprint && (
+                <div className="feiyin-meta-item feiyin-meta-item-wide">
+                  <span className="feiyin-meta-label">{t.asr_fingerprint}</span>
+                  <code className="feiyin-fp-code">{formatFingerprint(view.fingerprint)}</code>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!view.local && (
+            <div className="feiyin-field">
+              <span className="feiyin-field-label">{t.feiyin_net_mode}</span>
+              <div className="feiyin-segmented">
+                {netOptions.map(([m, label]) => (
+                  <label key={m} className={`feiyin-seg-item ${view.mode === m ? 'active' : ''}`}>
+                    <input
+                      type="radio"
+                      name="feiyin_net_mode"
+                      checked={view.mode === m}
+                      onChange={() => update(m, deviceName)}
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="feiyin-field">
+            <label className="feiyin-field-label" htmlFor="feiyin-device-name-input">
+              {t.feiyin_device_name}
+            </label>
             <input
+              id="feiyin-device-name-input"
               className="input"
               value={deviceName}
               placeholder={view.computer_name}
               onChange={(e) => setDeviceName(e.target.value)}
               onBlur={() => { if (deviceName !== view.device_name) update(view.mode, deviceName); }}
             />
-            <p className="form-hint">{t.feiyin_device_name_hint}</p>
+            <p className="feiyin-field-hint">{t.feiyin_device_name_hint}</p>
           </div>
 
-          <div className="form-group" style={{ marginTop: '12px' }}>
+          {canUseLocal && (
+            <div className="feiyin-local-strip">
+              <span className="feiyin-local-strip-text">{t.feiyin_local_connect_hint}</span>
+              <div style={{ flex: '1 1 200px' }}>
+                <input
+                  className="input"
+                  value={userId}
+                  maxLength={12}
+                  autoComplete="off"
+                  placeholder={t.feiyin_user_id_placeholder}
+                  aria-label={t.feiyin_user_id}
+                  onChange={(e) => setUserId(e.target.value)}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={switchToLocal}
+                disabled={busy || !userId.trim()}
+              >
+                {t.feiyin_use_local}
+              </button>
+            </div>
+          )}
+
+          <div className="feiyin-actions-bar">
             <button type="button" className="btn btn-primary btn-sm" onClick={test} disabled={busy}>
               {busy ? t.feiyin_testing : t.feiyin_test}
             </button>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              style={{ marginLeft: '8px' }}
-              onClick={() => { setRepairing(true); setErr(''); setTestMsg(''); }}
+              onClick={() => { setRepairing(true); setErr(''); setStatusNotice(''); }}
               disabled={busy}
             >
               {t.feiyin_repair}
             </button>
-            {canUseLocal && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                style={{ marginLeft: '8px' }}
-                onClick={switchToLocal}
-                disabled={busy}
-              >
-                {t.feiyin_use_local}
-              </button>
-            )}
-            {testMsg && (
-              <span className="qwen3-test-result qwen3-test-success">{testMsg}</span>
-            )}
+            <button
+              type="button"
+              className="feiyin-btn-danger-ghost"
+              onClick={() => { setErr(''); setConfirmVoiceprintReset(true); }}
+              disabled={busy}
+            >
+              {t.feiyin_voiceprint_reset}
+            </button>
           </div>
+
+          {statusNotice && (
+            <div className="feiyin-result-pill success">{statusNotice}</div>
+          )}
         </>
       )}
 
       {showForm && (
         <>
           {!view.paired && (
-            <p className="form-hint" style={{ color: 'var(--brand-primary)', marginBottom: '8px' }}>
-              {t.feiyin_not_paired}
-            </p>
+            <div className="feiyin-alert feiyin-alert-warn">
+              {view.needs_user_id ? t.feiyin_legacy_upgrade_hint : t.feiyin_not_paired}
+            </div>
           )}
-          {/* FLASH-P3-C：没配上 / 重新配对时，本机装了 flashasr 也可直接改用本机 */}
+
+          {userIdField}
+
           {canUseLocal && (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              style={{ marginBottom: '12px' }}
-              onClick={switchToLocal}
-              disabled={busy}
-            >
-              {t.feiyin_use_local}
-            </button>
+            <div className="feiyin-local-strip">
+              <span className="feiyin-local-strip-text">{t.feiyin_local_connect_hint}</span>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={switchToLocal}
+                disabled={busy || !userId.trim()}
+              >
+                {t.feiyin_use_local}
+              </button>
+            </div>
           )}
-          <div className="radio-group">
+
+          <div className="feiyin-segmented">
             {(['code', 'manual'] as const).map((k) => (
-              <label key={k} className={`radio-card ${tab === k ? 'active' : ''}`}>
+              <label key={k} className={`feiyin-seg-item ${tab === k ? 'active' : ''}`}>
                 <input
                   type="radio"
                   name="feiyin_pair_tab"
                   checked={tab === k}
                   onChange={() => { setTab(k); setErr(''); setProbed(null); }}
-                  className="radio-input"
                 />
-                <span className="custom-radio"></span>
-                <div className="radio-content">
-                  <span className="radio-title">{k === 'code' ? t.feiyin_tab_code : t.feiyin_tab_manual}</span>
-                </div>
+                <span>{k === 'code' ? t.feiyin_tab_code : t.feiyin_tab_manual}</span>
               </label>
             ))}
           </div>
 
           {tab === 'code' && (
-            <div className="form-group" style={{ marginTop: '12px' }}>
-              <textarea
-                className="input"
-                rows={3}
-                style={{ width: '100%', resize: 'vertical' }}
-                value={code}
-                placeholder={t.feiyin_code_placeholder}
-                onChange={(e) => setCode(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                style={{ marginTop: '8px' }}
-                onClick={pairWithCode}
-                disabled={busy || !code.trim()}
-              >
-                {t.feiyin_pair}
-              </button>
-            </div>
+            <>
+              <div className="feiyin-field">
+                <label className="feiyin-field-label" htmlFor="feiyin-code-input">
+                  {t.feiyin_code_label}
+                </label>
+                <textarea
+                  id="feiyin-code-input"
+                  className="input feiyin-textarea"
+                  rows={3}
+                  value={code}
+                  placeholder={t.feiyin_code_placeholder}
+                  onChange={(e) => setCode(e.target.value)}
+                />
+              </div>
+
+              {pairCodeField}
+
+              <div className="feiyin-actions-bar">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={pairWithCode}
+                  disabled={busy || !userId.trim() || !code.trim() || !pairCode.trim()}
+                >
+                  {busy ? t.feiyin_testing : t.feiyin_pair}
+                </button>
+                {view.paired && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => { setRepairing(false); setErr(''); setProbed(null); }}
+                  >
+                    {t.feiyin_cancel}
+                  </button>
+                )}
+              </div>
+            </>
           )}
 
           {tab === 'manual' && !probed && (
-            <div style={{ marginTop: '12px' }}>
-              <div className="form-group">
-                <span className="form-label">{t.feiyin_lan}</span>
-                <input className="input" value={lan} placeholder={t.feiyin_addr_placeholder}
-                  onChange={(e) => setLan(e.target.value)} />
+            <>
+              <div className="feiyin-grid-2">
+                <div className="feiyin-field">
+                  <span className="feiyin-field-label">{t.feiyin_lan}</span>
+                  <input
+                    className="input"
+                    value={lan}
+                    placeholder={t.feiyin_addr_placeholder}
+                    onChange={(e) => setLan(e.target.value)}
+                  />
+                </div>
+                <div className="feiyin-field">
+                  <span className="feiyin-field-label">{t.feiyin_wan}</span>
+                  <input
+                    className="input"
+                    value={wan}
+                    placeholder={t.feiyin_addr_placeholder}
+                    onChange={(e) => setWan(e.target.value)}
+                  />
+                </div>
               </div>
-              <div className="form-group">
-                <span className="form-label">{t.feiyin_wan}</span>
-                <input className="input" value={wan} placeholder={t.feiyin_addr_placeholder}
-                  onChange={(e) => setWan(e.target.value)} />
+
+              <div className="feiyin-grid-2">
+                <div className="feiyin-field">
+                  <span className="feiyin-field-label">{t.feiyin_key}</span>
+                  <input
+                    className="input"
+                    type="password"
+                    value={key}
+                    onChange={(e) => setKey(e.target.value)}
+                  />
+                </div>
+                {pairCodeField}
               </div>
-              <div className="form-group">
-                <span className="form-label">{t.feiyin_key}</span>
-                <input className="input" type="password" value={key}
-                  onChange={(e) => setKey(e.target.value)} />
+
+              <div className="feiyin-actions-bar">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={probe}
+                  disabled={busy || !userId.trim() || !key.trim() || !pairCode.trim() || (!lan.trim() && !wan.trim())}
+                >
+                  {busy ? t.feiyin_testing : t.feiyin_next}
+                </button>
+                {view.paired && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => { setRepairing(false); setErr(''); setProbed(null); }}
+                  >
+                    {t.feiyin_cancel}
+                  </button>
+                )}
               </div>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={probe}
-                disabled={busy || !key.trim() || (!lan.trim() && !wan.trim())}
-              >
-                {busy ? t.feiyin_testing : t.feiyin_next}
-              </button>
-            </div>
+            </>
           )}
 
           {tab === 'manual' && probed && (
-            <div className="form-group" style={{ marginTop: '12px' }}>
-              <span className="form-label">{t.feiyin_confirm_fp_title}</span>
-              <p className="form-hint" style={{ wordBreak: 'break-all' }}>
-                {probed.endpoint}<br />
-                <code>{formatFingerprint(probed.fingerprint)}</code>
-              </p>
-              <p className="form-hint">{t.feiyin_confirm_fp_hint}</p>
-              <button type="button" className="btn btn-primary btn-sm" onClick={confirmManual} disabled={busy}>
-                {t.feiyin_confirm}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                style={{ marginLeft: '8px' }}
-                onClick={() => setProbed(null)}
-                disabled={busy}
-              >
-                {t.feiyin_cancel}
-              </button>
+            <div className="feiyin-fp-verify-card">
+              <span className="feiyin-field-label">{t.feiyin_confirm_fp_title}</span>
+              <span className="feiyin-meta-value">{probed.endpoint}</span>
+              <code className="feiyin-fp-code">{formatFingerprint(probed.fingerprint)}</code>
+              <p className="feiyin-field-hint">{t.feiyin_confirm_fp_hint}</p>
+              <div className="feiyin-actions-bar">
+                <button type="button" className="btn btn-primary btn-sm" onClick={confirmManual} disabled={busy}>
+                  {t.feiyin_confirm}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setProbed(null)}
+                  disabled={busy}
+                >
+                  {t.feiyin_cancel}
+                </button>
+              </div>
             </div>
-          )}
-
-          {view.paired && (
-            <button
-              type="button"
-              className="btn btn-link"
-              style={{ marginTop: '8px' }}
-              onClick={() => { setRepairing(false); setErr(''); setProbed(null); }}
-            >
-              {t.feiyin_cancel}
-            </button>
           )}
         </>
       )}
 
       {err && (
-        <p className="form-hint qwen3-test-failed" style={{ marginTop: '8px' }}>
+        <div className="feiyin-alert feiyin-alert-error" role="alert">
           {errorText(t, err)}
-        </p>
+        </div>
+      )}
+
+      {confirmVoiceprintReset && (
+        <div className="modal-overlay" onClick={() => !busy && setConfirmVoiceprintReset(false)}>
+          <div className="modal-dialog" style={{ maxWidth: '420px' }} role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span className="modal-title">{t.feiyin_voiceprint_reset_title}</span>
+              <button className="modal-close" onClick={() => !busy && setConfirmVoiceprintReset(false)}>×</button>
+            </div>
+            <div className="modal-body">
+              <p className="feiyin-field-hint">{t.feiyin_voiceprint_reset_desc}</p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-secondary" onClick={() => setConfirmVoiceprintReset(false)} disabled={busy}>
+                {t.feiyin_cancel}
+              </button>
+              <button type="button" className="btn btn-primary btn-accent" onClick={handleResetVoiceprint} disabled={busy}>
+                {busy ? t.feiyin_voiceprint_resetting : t.feiyin_voiceprint_reset_confirm}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

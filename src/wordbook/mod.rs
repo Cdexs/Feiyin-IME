@@ -147,16 +147,26 @@ impl Wordbook {
 
     /// Learn a correction by comparing original ASR output with edited text.
     /// WORDBOOK-SINGLEWORD-001-CORE: produces corrected-side word for single-word model.
+    /// 主程序浮层人工改词纠错直接沉淀为用户词条（`source = "user"`），便于跨终端上传同步。
     #[allow(dead_code)]
     pub fn learn_correction(&self, original: &str, edited: &str, threshold: u32) -> Result<()> {
         let Some(corrected_part) = extract_correction_word(original, edited) else {
             return Ok(());
         };
 
-        self.learn_suggestion(&corrected_part, threshold)
+        self.learn_suggestion_with_source(&corrected_part, threshold, "user")
     }
 
     pub fn learn_suggestion(&self, word: &str, threshold: u32) -> Result<()> {
+        self.learn_suggestion_with_source(word, threshold, "system")
+    }
+
+    pub fn learn_suggestion_with_source(
+        &self,
+        word: &str,
+        threshold: u32,
+        source: &str,
+    ) -> Result<()> {
         let word = word.trim();
         if word.is_empty() {
             return Ok(());
@@ -192,12 +202,13 @@ impl Wordbook {
         }
 
         log::warn!(
-            "[AUTOLEARN] promoted after threshold: '{}' ({}/{})",
+            "[AUTOLEARN] promoted after threshold: '{}' ({}/{}, source={})",
             word,
             count,
-            threshold
+            threshold,
+            source
         );
-        self.cache.borrow_mut().add_entry(word, "system")?;
+        self.cache.borrow_mut().add_entry(word, source)?;
         let _ = db::delete_candidate(word);
 
         Ok(())

@@ -6850,6 +6850,18 @@ fn convert_to_friendly_error(message: &str, ui_language: config::UiLanguage) -> 
     if has(&["servicebusy", "servicepaused"]) {
         return strings.error_feiyin_busy.to_string();
     }
+    if has(&["invalidpaircode"]) {
+        return strings.error_feiyin_pair_code.to_string();
+    }
+    if has(&["invaliduserid"]) {
+        return strings.error_feiyin_user_id.to_string();
+    }
+    if has(&["usermismatch"]) {
+        return strings.error_feiyin_user_mismatch.to_string();
+    }
+    if has(&["missingdeviceinfo"]) {
+        return strings.error_feiyin_device_info.to_string();
+    }
     if has(&[
         "invalidkey",
         "keyrevoked",
@@ -7411,11 +7423,21 @@ fn process_controller_events(
                     let runtime_config = Arc::clone(runtime_config);
                     let edited = text.clone();
                     thread::spawn(move || {
-                        let auto_learn_threshold = read_auto_learn_threshold(&runtime_config);
-                        if let Err(e) = wordbook::Wordbook::open().and_then(|wb| {
+                        let cfg = clone_runtime_config(&runtime_config);
+                        let auto_learn_threshold = cfg.auto_learn_threshold.max(1);
+                        let is_feiyin = transcription::AsrModel::from_config(&cfg.audio.asr_model)
+                            == transcription::AsrModel::FeiyinServer;
+                        match wordbook::Wordbook::open().and_then(|wb| {
                             wb.learn_correction(&original, &edited, auto_learn_threshold)
                         }) {
-                            log::debug!("Overlay auto-learning skipped: {}", e);
+                            Ok(()) => {
+                                if is_feiyin {
+                                    sync_feiyin_wordbook_if_pending();
+                                }
+                            }
+                            Err(e) => {
+                                log::debug!("Overlay auto-learning skipped: {}", e);
+                            }
                         }
                     });
                 }
@@ -8932,6 +8954,7 @@ fn main() -> Result<()> {
             let _ = std::mem::ManuallyDrop::new(file);
         }
     }
+    spawn_startup_wordbook_sync(&runtime_config);
     // FLASH-P3-A：识别服务看护（asr_service::supervisor）随本机识别服务删除（识别服务在 flashasr）。
     #[cfg(target_os = "windows")]
     run_controller(runtime_config)?;
@@ -8944,6 +8967,67 @@ fn main() -> Result<()> {
         log::warn!("Non-Windows/non-macOS platform is not supported in controller mode yet");
     }
     Ok(())
+}
+
+fn sync_feiyin_wordbook_now() {
+    let pairing = crate::asr_shared::remote::RemotePairing::load_for_use();
+    if !pairing.is_paired() {
+        return;
+    }
+    match crate::asr_shared::ws_rpc::run_wordbook_sync(
+        &pairing,
+        Duration::from_secs(6),
+        || crate::wordbook::db::load_user_words().map_err(|e| e.to_string()),
+        |uid| crate::wordbook::db::load_sync_baseline(uid).map_err(|e| e.to_string()),
+        crate::wordbook::db::compute_user_words_3way_merge,
+        |uid, user_words, system_words, entries| {
+            let snaps: Vec<crate::wordbook::db::RemoteSyncEntrySnapshot> = entries
+                .iter()
+                .map(|e| crate::wordbook::db::RemoteSyncEntrySnapshot {
+                    word: e.word.clone(),
+                    source: e.source.clone(),
+                    hit_count: e.hit_count,
+                    created_at: e.created_at.clone(),
+                    last_used_at: e.last_used_at.clone(),
+                })
+                .collect();
+            crate::wordbook::db::apply_remote_wordbook_sync(uid, user_words, system_words, &snaps)
+                .map_err(|e| e.to_string())
+        },
+    ) {
+        Ok(res) => log::info!(
+            "Feiyin wordbook synced for {}: user={}, system={}",
+            pairing.user_id,
+            res.user_count,
+            res.system_count
+        ),
+        Err(e) => log::warn!("Feiyin wordbook sync skipped/failed: {}", e),
+    }
+}
+
+fn sync_feiyin_wordbook_if_pending() {
+    let pairing = crate::asr_shared::remote::RemotePairing::load_for_use();
+    if !pairing.is_paired() {
+        return;
+    }
+    match crate::wordbook::db::has_pending_user_word_changes(&pairing.user_id) {
+        Ok(true) => sync_feiyin_wordbook_now(),
+        Ok(false) => {}
+        Err(e) => log::warn!("Check pending user wordbook changes failed: {}", e),
+    }
+}
+
+fn spawn_startup_wordbook_sync(runtime_config: &Arc<RwLock<AppConfig>>) {
+    let is_feiyin = runtime_config
+        .read()
+        .map(|c| c.audio.asr_model == config::NEW_INSTALL_ASR_MODEL)
+        .unwrap_or(false);
+    if !is_feiyin {
+        return;
+    }
+    std::thread::spawn(|| {
+        sync_feiyin_wordbook_now();
+    });
 }
 
 // FLASH-P3-C：放在第一个既有测试模块之前不行 —— hotkey.rs 等源码护栏的 `main_prod_lines` 在第一个
@@ -14489,6 +14573,10 @@ mod friendly_error_i18n_tests {
         "服务端错误：FingerprintMismatch",
         "服务端错误：ModelNotReady: 本机未加载本地实时模型",
         "服务端错误：ServicePaused (HTTP 503)",
+        "服务端错误：InvalidPairCode",
+        "服务端错误：InvalidUserId",
+        "服务端错误：UserMismatch",
+        "服务端错误：MissingDeviceInfo",
     ];
 
     fn has_cjk(s: &str) -> bool {
@@ -14522,6 +14610,10 @@ mod friendly_error_i18n_tests {
             ("服务端错误：DeviceMismatch", s.error_feiyin_repair),
             ("服务端错误：FingerprintMismatch", s.error_feiyin_repair),
             ("服务端错误：NotPaired", s.error_feiyin_repair),
+            ("服务端错误：InvalidPairCode", s.error_feiyin_pair_code),
+            ("服务端错误：InvalidUserId", s.error_feiyin_user_id),
+            ("服务端错误：UserMismatch", s.error_feiyin_user_mismatch),
+            ("服务端错误：MissingDeviceInfo", s.error_feiyin_device_info),
         ];
         for (raw, want) in cases {
             assert_eq!(
@@ -14560,10 +14652,14 @@ mod friendly_error_i18n_tests {
                 s.error_microphone,
                 s.error_mic_muted,
                 s.error_unexpected,
-                // ASR-SERVER-491 S8：自家识别服务三条（也在 i18n 表内）
+                // ASR-SERVER-491 S8：自家识别服务（也在 i18n 表内）
                 s.error_feiyin_not_ready,
                 s.error_feiyin_busy,
                 s.error_feiyin_repair,
+                s.error_feiyin_pair_code,
+                s.error_feiyin_user_id,
+                s.error_feiyin_user_mismatch,
+                s.error_feiyin_device_info,
             ];
             for raw in REAL_ERRORS {
                 let shown = convert_to_friendly_error(raw, lang);

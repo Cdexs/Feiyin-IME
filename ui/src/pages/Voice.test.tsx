@@ -651,13 +651,17 @@ describe('VoicePage - 首次连接向导入口（FLASH-P3-C）', () => {
     expect(screen.getByText(zhHans.voice_conn_not_ready as string)).toBeInTheDocument();
   });
 
-  it('P3C-VOICE-2: 本机有 flashasr 不自动连；点「改用本机」后显示已连接本机、提示卡消失', async () => {
+  it('P3C-VOICE-2: 本机有 flashasr 不自动连；填写用户ID并点「改用本机」后显示已连接本机、提示卡消失', async () => {
     render(<VoicePage config={config} updateConfig={vi.fn()} onOpenWizard={vi.fn()} />);
     const btn = await screen.findByRole('button', { name: zhHans.feiyin_use_local as string });
-    expect(mockInvoke).not.toHaveBeenCalledWith('asr_local_use');
+    expect(mockInvoke).not.toHaveBeenCalledWith('asr_local_use', expect.anything());
+    expect(btn).toBeDisabled();
+    const uidInput = screen.getByLabelText(zhHans.feiyin_user_id as string);
+    expect((uidInput as HTMLInputElement).value).toBe('');
+    fireEvent.change(uidInput, { target: { value: 'Gavin01' } });
     fireEvent.click(btn);
     expect(await screen.findByText(zhHans.feiyin_local_paired as string)).toBeInTheDocument();
-    expect(mockInvoke).toHaveBeenCalledWith('asr_local_use');
+    expect(mockInvoke).toHaveBeenCalledWith('asr_local_use', { userId: 'Gavin01' });
     expect(screen.queryByText(zhHans.voice_conn_not_ready as string)).not.toBeInTheDocument();
   });
 

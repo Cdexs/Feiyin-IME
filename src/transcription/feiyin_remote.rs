@@ -66,14 +66,16 @@ impl FlashOptions {
     }
 }
 
-/// `run-task` 的 `parameters.feiyin`：本机身份 + flashasr 扩展开关。
+/// `run-task` 的 `parameters.feiyin`：本机身份 + flashasr 扩展开关（API.md §5.3）。
 pub fn run_task_ext(p: &RemotePairing, o: &FlashOptions) -> serde_json::Value {
     let mut v = serde_json::json!({
+        "user_id": p.user_id,
         "device_id": p.device_id,
         "device_name": p.effective_device_name(),
         "output_optimization_enabled": o.optimize,
         "strip_trailing_punct": o.strip_trailing,
         "chinese_script": o.chinese_script,
+        "word_times": false,
     });
     if let Some(scene) = &o.scene {
         v["scene"] = scene.clone();
@@ -115,7 +117,10 @@ pub fn connect(
     p: &RemotePairing,
     timeout: Duration,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
-    if !p.is_paired() || p.device_id.is_empty() {
+    if !p.is_paired()
+        || !crate::asr_shared::remote::is_valid_device_id(&p.device_id)
+        || p.effective_device_name().trim().is_empty()
+    {
         bail!("服务端错误：{ERR_NOT_PAIRED}");
     }
     let t0 = Instant::now();
@@ -158,44 +163,7 @@ fn race_tcp(
     if candidates.is_empty() {
         bail!("服务端错误：{ERR_NOT_PAIRED}");
     }
-    let (tx, rx) = mpsc::channel();
-    for (rank, (endpoint, net)) in candidates.iter().enumerate() {
-        let (tx, endpoint, net) = (tx.clone(), endpoint.to_string(), *net);
-        // 输了的那路连上后随线程结束自然关闭（只建了 TCP，对方看到的是一次空连接）。
-        std::thread::spawn(move || {
-            let r = tls_pin::tcp_connect(&endpoint, timeout);
-            let _ = tx.send((rank, endpoint, net, r));
-        });
-    }
-    drop(tx);
-    let mut best: Option<(TcpStream, String, &'static str)> = None;
-    let mut deadline: Option<Instant> = None;
-    let mut last_err = String::new();
-    loop {
-        let msg = match deadline {
-            None => rx.recv().ok(),
-            Some(d) => rx
-                .recv_timeout(d.saturating_duration_since(Instant::now()))
-                .ok(),
-        };
-        let Some((rank, endpoint, net, r)) = msg else {
-            break;
-        };
-        match r {
-            Ok(s) if rank == 0 => return Ok((s, endpoint, net)),
-            Ok(s) => {
-                if best.is_none() {
-                    best = Some((s, endpoint, net));
-                    deadline = Some(Instant::now() + LAN_GRACE);
-                }
-            }
-            Err(e) => {
-                log::info!("[ASR-SERVER-491] {net} {endpoint} connect failed: {e}");
-                last_err = e.to_string();
-            }
-        }
-    }
-    best.ok_or_else(|| anyhow!("网络失败：连接失败 - {last_err}"))
+    tls_pin::race_tcp(candidates, timeout).map_err(|e| anyhow!("网络失败：连接失败 - {e}"))
 }
 
 fn map_handshake_error(e: &WsError, verifier: &PinnedCert) -> anyhow::Error {
@@ -226,6 +194,7 @@ mod tests {
     #[test]
     fn run_task_ext_carries_identity_and_text_params_at_top_level() {
         let p = RemotePairing {
+            user_id: "Gavin01".into(),
             device_id: "dev1".into(),
             device_name: "书房".into(),
             ..Default::default()
@@ -241,11 +210,13 @@ mod tests {
             translate_flag: Some(Arc::clone(&flag)),
         };
         let v = run_task_ext(&p, &o);
+        assert_eq!(v["user_id"], "Gavin01");
         assert_eq!(v["device_id"], "dev1");
         assert_eq!(v["device_name"], "书房");
         assert_eq!(v["output_optimization_enabled"], true);
         assert_eq!(v["strip_trailing_punct"], true);
         assert_eq!(v["chinese_script"], "traditional");
+        assert_eq!(v["word_times"], false);
         assert!(v.get("scene").is_none(), "场景感知关 ⇒ 不传");
         assert!(v.get("postprocess").is_none(), "S10 起不再发 postprocess");
         // 三项在 parameters 顶层（经 Feiyin 分支合并），不在 feiyin 里。

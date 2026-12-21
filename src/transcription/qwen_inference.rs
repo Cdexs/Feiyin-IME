@@ -51,6 +51,19 @@ const AUDIO_CHUNK_BYTES: usize = 3200;
 /// 静默超时（finish-task 后服务端连续无消息即异常）
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// flashasr 保活 Ping 间隔与等终稿超时（API.md §4.4 / §6.2）：
+/// 服务端空闲超时 60s（不主动发 Ping），开翻译首次加载离线翻译模型或慢大模型优化可达数十秒（上限 60s）。
+const FEIYIN_PING_INTERVAL: Duration = Duration::from_secs(20);
+const FEIYIN_FINAL_TIMEOUT: Duration = Duration::from_secs(65);
+
+fn final_silence_timeout(is_feiyin: bool) -> Duration {
+    if is_feiyin {
+        FEIYIN_FINAL_TIMEOUT
+    } else {
+        SILENCE_TIMEOUT
+    }
+}
+
 /// 固定四语 language_hints（Gavin 拍板 + 主控定稿）
 /// 产品默认支持中英韩日，让 ASR 后端在四语范围内自动检测
 /// 正好卡 Qwen-Audio-3.0 的 4 个上限，不会截断
@@ -1403,7 +1416,9 @@ fn realtime_session(
     let t_streaming = std::time::Instant::now();
     let hard_cap = compute_hard_cap(16000 * 60); // 预估 60s，录音结束后重算
     let _ = hard_cap;
+    let is_feiyin = matches!(target, OnlineTarget::Feiyin(..));
     let mut last_ws_activity = std::time::Instant::now();
+    let mut last_ws_send = std::time::Instant::now();
 
     // ASR-074 永久诊断埋点（debug 级别，仅 -debug 下输出）
     // 目的：定位循环瓶颈在 read 还是 send，以及 chunk_rx 积压曲线
@@ -1552,6 +1567,7 @@ fn realtime_session(
                                 ws_socket
                                     .send(Message::Binary(binary_chunk.into()))
                                     .map_err(|e| anyhow!("网络失败：发送音频帧失败 - {}", e))?;
+                                last_ws_send = std::time::Instant::now();
                                 let _send_elapsed_us = _send_start.elapsed().as_micros() as u64;
                                 send_count += 1;
                                 send_sum_us += _send_elapsed_us;
@@ -1567,11 +1583,18 @@ fn realtime_session(
                             }
                         }
                         send_json(&mut ws_socket, &finish_task)?;
+                        last_ws_send = std::time::Instant::now();
                         finish_task_sent = true;
-                        // 录音结束，恢复长 timeout 阻塞读最终结果
+                        // 录音结束：Feiyin 用 5s 读超时以便等终稿期间按 ≤20s 周期发 Ping 保活并支持取消；
+                        // 阿里直连保持 10s 阻塞读超时。
+                        let wait_read_timeout = if is_feiyin {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_secs(10)
+                        };
                         set_socket_timeouts(
                             &mut ws_socket,
-                            Duration::from_secs(10),
+                            wait_read_timeout,
                             Duration::from_secs(10),
                         )
                         .context("网络失败：恢复读 timeout 失败")?;
@@ -1606,6 +1629,7 @@ fn realtime_session(
                 ws_socket
                     .send(Message::Binary(binary_chunk.into()))
                     .map_err(|e| anyhow!("网络失败：发送音频帧失败 - {}", e))?;
+                last_ws_send = std::time::Instant::now();
                 let _send_elapsed_us = _send_start.elapsed().as_micros() as u64;
                 send_count += 1;
                 send_sum_us += _send_elapsed_us;
@@ -1621,7 +1645,15 @@ fn realtime_session(
             }
         }
 
-        // 读 ws_socket（非阻塞 1ms timeout）
+        // API.md §4.4：连接期间（含说完等终稿期间）每 ≤30s 发 Ping 保活（flashasr 空闲 60s 踢掉且不主动发 Ping）。
+        if is_feiyin && last_ws_send.elapsed() >= FEIYIN_PING_INTERVAL {
+            ws_socket
+                .send(Message::Ping(Vec::new().into()))
+                .map_err(|e| anyhow!("网络失败：发送保活 Ping 失败 - {}", e))?;
+            last_ws_send = std::time::Instant::now();
+        }
+
+        // 读 ws_socket（录音期间 1ms 非阻塞模拟；finish-task 后 Feiyin 5s / 阿里 10s）
         // ASR-074 永久埋点: 记录 read() 单次耗时分布
         let _read_start = std::time::Instant::now();
         let ws_read_result = ws_socket.read();
@@ -1755,12 +1787,12 @@ fn realtime_session(
             }
             Ok(Message::Frame(_)) => {}
             Err(e) if is_read_timeout(&e) => {
-                // 1ms timeout 是预期的（非阻塞模拟），继续循环
-                // 只有在 finish_task_sent 后的 10s timeout 才是真超时
-                if finish_task_sent && last_ws_activity.elapsed() >= SILENCE_TIMEOUT {
+                // 录音期 1ms timeout 是预期（非阻塞模拟）；finish_task_sent 后按目标决定总等待上限（阿里 10s，Feiyin 65s）
+                let final_timeout = final_silence_timeout(is_feiyin);
+                if finish_task_sent && last_ws_activity.elapsed() >= final_timeout {
                     summary.outcome = "failed";
                     log::info!("{}", summary.format_summary());
-                    bail!("超时：服务端 10s 无响应");
+                    bail!("超时：服务端 {}s 无响应", final_timeout.as_secs());
                 }
             }
             Err(e) => bail!("网络失败：读取消息失败 - {}", e),
@@ -2499,6 +2531,23 @@ mod tests {
             std::time::Duration::from_secs(5),
             "CONNECT_TIMEOUT must stay 5s, 040-A 分段埋点依赖此上限"
         );
+    }
+
+    #[test]
+    fn feiyin_keepalive_and_final_timeout_bounds() {
+        assert!(
+            FEIYIN_PING_INTERVAL <= std::time::Duration::from_secs(30),
+            "API.md §4.4 要求每 ≤30s 发 Ping 保活"
+        );
+        assert!(
+            FEIYIN_FINAL_TIMEOUT > std::time::Duration::from_secs(60),
+            "API.md §6.2 离线翻译最长等待 60s，终稿超时须大于 60s"
+        );
+        assert_eq!(
+            final_silence_timeout(false),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(final_silence_timeout(true), FEIYIN_FINAL_TIMEOUT);
     }
 
     // ============================================================

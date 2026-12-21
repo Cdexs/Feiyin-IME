@@ -1,6 +1,9 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[allow(dead_code)]
+#[path = "../../src/asr_shared/mod.rs"]
+mod asr_shared;
 mod asr_server; // ASR-SERVER-491 S8 / FLASH-P3-A：只剩「连识别服务」配对命令
 mod audio;
 mod config;
@@ -204,6 +207,7 @@ fn main() {
             wordbook::get_wordbook_stats,
             wordbook::add_wordbook_entry,
             wordbook::delete_wordbook_entry_by_id,
+            wordbook::sync_wordbook,
             usage::get_usage_week,
             asr_server::asr_remote_get,
             asr_server::asr_remote_pair_code,
@@ -212,6 +216,7 @@ fn main() {
             asr_server::asr_remote_update,
             asr_server::asr_remote_test,
             asr_server::asr_remote_status, // FLASH-P3-C
+            asr_server::asr_reset_voiceprint,
             asr_server::asr_local_detect,
             asr_server::asr_local_use,
             asr_server::asr_connection_state,

@@ -46,6 +46,16 @@ pub struct StoredWordbookEntry {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct WordbookEntryWithStats {
+    pub id: i64,
+    pub word: String,
+    pub source: String,
+    pub created_at: String,
+    pub hit_count: i64,
+}
+
 pub fn load_entries() -> Result<Vec<WordbookEntry>> {
     let conn = open_connection()?;
     let mut stmt = conn.prepare("SELECT word, source, created_at FROM wordbook ORDER BY id ASC")?;
@@ -80,6 +90,262 @@ pub fn load_word_entries() -> Result<Vec<StoredWordbookEntry>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(entries)
+}
+
+#[allow(dead_code)]
+pub fn load_word_entries_with_stats() -> Result<Vec<WordbookEntryWithStats>> {
+    let conn = open_connection()?;
+    let mut stmt = conn.prepare(
+        "SELECT id, word, source, created_at, hit_count FROM wordbook ORDER BY hit_count DESC, id DESC",
+    )?;
+    let entries = stmt
+        .query_map([], |row| {
+            Ok(WordbookEntryWithStats {
+                id: row.get(0)?,
+                word: row.get(1)?,
+                source: row.get(2)?,
+                created_at: row.get(3)?,
+                hit_count: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(entries)
+}
+
+#[allow(dead_code)]
+pub fn load_user_words() -> Result<Vec<String>> {
+    let conn = open_connection()?;
+    let mut stmt = conn.prepare(
+        "SELECT word FROM wordbook WHERE source = 'user' ORDER BY hit_count DESC, id DESC",
+    )?;
+    let words = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(words)
+}
+
+#[allow(dead_code)]
+pub fn compute_user_words_3way_merge(
+    local_user: &[String],
+    remote_user: &[String],
+    baseline: Option<&[String]>,
+) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged: Vec<String> = Vec::new();
+    let push_unique = |w: &str, seen: &mut HashSet<String>, out: &mut Vec<String>| {
+        let trimmed = w.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    match baseline {
+        None => {
+            // 首次为该 user_id 同步：先保云端顺序，再把本机尚未上云的用户词条并入（防止空库/老库相互覆盖）。
+            for w in remote_user {
+                push_unique(w, &mut seen, &mut merged);
+            }
+            for w in local_user {
+                push_unique(w, &mut seen, &mut merged);
+            }
+        }
+        Some(base) => {
+            let base_set: HashSet<&str> = base.iter().map(|s| s.trim()).collect();
+            let local_set: HashSet<&str> = local_user.iter().map(|s| s.trim()).collect();
+            // 本机上次同步后手动/纠错删除的条目：不回流到云端
+            let locally_removed: HashSet<&str> = base_set
+                .iter()
+                .copied()
+                .filter(|w| !local_set.contains(w))
+                .collect();
+            for w in remote_user {
+                let tw = w.trim();
+                if !locally_removed.contains(tw) {
+                    push_unique(tw, &mut seen, &mut merged);
+                }
+            }
+            // 本机上次同步后新增的用户词条 / 浮层纠错词条：追加到列表
+            for w in local_user {
+                let tw = w.trim();
+                if !base_set.contains(tw) {
+                    push_unique(tw, &mut seen, &mut merged);
+                }
+            }
+        }
+    }
+    merged
+}
+
+#[allow(dead_code)]
+fn ensure_sync_state_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wordbook_sync_state (\
+         \n    user_id TEXT PRIMARY KEY,\
+         \n    synced_user_words_json TEXT NOT NULL,\
+         \n    updated_at TEXT NOT NULL\
+         \n);",
+    )?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn load_sync_baseline(user_id: &str) -> Result<Option<Vec<String>>> {
+    let conn = open_connection()?;
+    load_sync_baseline_in_conn(&conn, user_id)
+}
+
+#[allow(dead_code)]
+fn load_sync_baseline_in_conn(conn: &Connection, user_id: &str) -> Result<Option<Vec<String>>> {
+    ensure_sync_state_table(conn)?;
+    let json_opt: Option<String> = conn
+        .query_row(
+            "SELECT synced_user_words_json FROM wordbook_sync_state WHERE user_id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json_opt.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()))
+}
+
+#[allow(dead_code)]
+pub fn has_pending_user_word_changes(user_id: &str) -> Result<bool> {
+    use std::collections::HashSet;
+    let conn = open_connection()?;
+    let baseline = load_sync_baseline_in_conn(&conn, user_id)?;
+    let mut stmt = conn.prepare("SELECT word FROM wordbook WHERE source = 'user'")?;
+    let local: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    match baseline {
+        None => Ok(!local.is_empty()),
+        Some(base) => {
+            let base_set: HashSet<String> = base.into_iter().collect();
+            Ok(local != base_set)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RemoteSyncEntrySnapshot {
+    pub word: String,
+    pub source: String,
+    pub hit_count: i64,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+/// 事务原子落盘：更新本地 `user` 词条集合、并入服务端 `system` 词条只读缓存（不丢历史本地 system 词条），
+/// 并刷新该 `user_id` 的上次同步基线。
+#[allow(dead_code)]
+pub fn apply_remote_wordbook_sync(
+    user_id: &str,
+    final_user_words: &[String],
+    remote_system_words: &[String],
+    remote_entries: &[RemoteSyncEntrySnapshot],
+) -> Result<()> {
+    let mut conn = open_connection()?;
+    apply_remote_wordbook_sync_in_conn(
+        &mut conn,
+        user_id,
+        final_user_words,
+        remote_system_words,
+        remote_entries,
+    )
+}
+
+#[allow(dead_code)]
+fn apply_remote_wordbook_sync_in_conn(
+    conn: &mut Connection,
+    user_id: &str,
+    final_user_words: &[String],
+    remote_system_words: &[String],
+    remote_entries: &[RemoteSyncEntrySnapshot],
+) -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    ensure_sync_state_table(conn)?;
+
+    let mut stats_map: HashMap<&str, &RemoteSyncEntrySnapshot> = HashMap::new();
+    for entry in remote_entries {
+        stats_map.insert(entry.word.as_str(), entry);
+    }
+
+    let final_user_set: HashSet<&str> = final_user_words.iter().map(|s| s.as_str()).collect();
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    let tx = conn.transaction()?;
+
+    // 1. 删除已不在最终 user_words 中的本地 user 词条（传播多端删除）
+    let existing_user: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, word FROM wordbook WHERE source = 'user'")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (id, w) in existing_user {
+        if !final_user_set.contains(w.as_str()) {
+            tx.execute("DELETE FROM wordbook WHERE id = ?1", params![id])?;
+        }
+    }
+
+    // 2. 写入或升级 user 词条并合并 hit_count / last_used_at
+    for w in final_user_words {
+        let snap = stats_map.get(w.as_str());
+        let created = snap
+            .map(|s| s.created_at.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&now_rfc);
+        let hit_count = snap.map(|s| s.hit_count).unwrap_or(0);
+        let last_used = snap.and_then(|s| s.last_used_at.as_deref());
+        tx.execute(
+            "INSERT INTO wordbook (word, source, created_at, hit_count, last_used_at)
+             VALUES (?1, 'user', ?2, ?3, ?4)
+             ON CONFLICT(word) DO UPDATE SET
+               source = 'user',
+               hit_count = MAX(wordbook.hit_count, excluded.hit_count),
+               last_used_at = COALESCE(excluded.last_used_at, wordbook.last_used_at)",
+            params![w, created, hit_count, last_used],
+        )?;
+    }
+
+    // 3. 并入云端自动学习的 system 词条（不删除历史本地 system 词条，也不把 user 词条降级为 system）
+    for sw in remote_system_words {
+        let snap = stats_map.get(sw.as_str());
+        let created = snap
+            .map(|s| s.created_at.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&now_rfc);
+        let hit_count = snap.map(|s| s.hit_count).unwrap_or(0);
+        let last_used = snap.and_then(|s| s.last_used_at.as_deref());
+        tx.execute(
+            "INSERT INTO wordbook (word, source, created_at, hit_count, last_used_at)
+             VALUES (?1, 'system', ?2, ?3, ?4)
+             ON CONFLICT(word) DO UPDATE SET
+               hit_count = CASE
+                 WHEN wordbook.source = 'system' THEN MAX(wordbook.hit_count, excluded.hit_count)
+                 ELSE wordbook.hit_count
+               END,
+               last_used_at = CASE
+                 WHEN wordbook.source = 'system' THEN COALESCE(excluded.last_used_at, wordbook.last_used_at)
+                 ELSE wordbook.last_used_at
+               END",
+            params![sw, created, hit_count, last_used],
+        )?;
+    }
+
+    let baseline_json = serde_json::to_string(final_user_words)?;
+    tx.execute(
+        "INSERT INTO wordbook_sync_state (user_id, synced_user_words_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(user_id) DO UPDATE SET
+           synced_user_words_json = excluded.synced_user_words_json,
+           updated_at = excluded.updated_at",
+        params![user_id, baseline_json, &now_rfc],
+    )?;
+
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn get_entry_by_id(id: i64) -> Result<Option<StoredWordbookEntry>> {
@@ -1733,6 +1999,100 @@ mod tests {
             file_db_hit_counts().get("重复词").copied().unwrap_or(-1),
             1,
             "同一词条多次出现只 +1（实际行为，非 +N）"
+        );
+    }
+
+    #[test]
+    fn wordbook_sync_3way_merge_and_sqlite_apply() {
+        // 1. 首次无 baseline ⇒ 云端 ∪ 本地并集（去重、云端顺序在前）
+        let first = compute_user_words_3way_merge(
+            &["本地词".into(), "共享词".into()],
+            &["云端词".into(), "共享词".into()],
+            None,
+        );
+        assert_eq!(first, vec!["云端词", "共享词", "本地词"]);
+
+        // 2. 已有 baseline：别端删了 "旧共享词"，本机没动它 ⇒ 应从结果消失（不僵尸复活）
+        //    同时本机新增 "本地新词"、本机删除 "本机删词"
+        let merged = compute_user_words_3way_merge(
+            &["云端词".into(), "本地新词".into()],
+            &["云端词".into(), "别端新词".into()],
+            Some(&[
+                "云端词".into(),
+                "旧共享词".into(),
+                "本机删词".into(),
+            ]),
+        );
+        assert_eq!(merged, vec!["云端词", "别端新词", "本地新词"]);
+
+        // 3. SQLite 事务：保留历史本地 system 词条、并入服务端 system 词条、user 优先升级、同步删除
+        let mut conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(WORD_SCHEMA).expect("schema");
+        conn.execute(
+            "INSERT INTO wordbook (word, source, created_at, hit_count) VALUES
+             ('历史系统词', 'system', '2026-01-01T00:00:00Z', 1),
+             ('要删用户词', 'user', '2026-01-01T00:00:00Z', 2),
+             ('冲突升级词', 'system', '2026-01-01T00:00:00Z', 3)",
+            [],
+        )
+        .unwrap();
+
+        let snaps = vec![
+            RemoteSyncEntrySnapshot {
+                word: "云端用户词".into(),
+                source: "user".into(),
+                hit_count: 9,
+                created_at: "2026-12-01T00:00:00Z".into(),
+                last_used_at: Some("2026-12-20T00:00:00Z".into()),
+            },
+            RemoteSyncEntrySnapshot {
+                word: "云端系统词".into(),
+                source: "system".into(),
+                hit_count: 4,
+                created_at: "2026-12-02T00:00:00Z".into(),
+                last_used_at: None,
+            },
+            RemoteSyncEntrySnapshot {
+                word: "冲突升级词".into(),
+                source: "user".into(),
+                hit_count: 1,
+                created_at: "2026-12-03T00:00:00Z".into(),
+                last_used_at: None,
+            },
+        ];
+
+        apply_remote_wordbook_sync_in_conn(
+            &mut conn,
+            "Gavin01",
+            &["云端用户词".into(), "冲突升级词".into()],
+            &["云端系统词".into(), "云端用户词".into()],
+            &snaps,
+        )
+        .unwrap();
+
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT word, source, hit_count FROM wordbook ORDER BY word")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        // '要删用户词' 已删除；'历史系统词' 保留；'冲突升级词' 升级为 user 且保留 max(hit_count=3)
+        assert_eq!(
+            rows,
+            vec![
+                ("云端用户词".into(), "user".into(), 9),
+                ("云端系统词".into(), "system".into(), 4),
+                ("冲突升级词".into(), "user".into(), 3),
+                ("历史系统词".into(), "system".into(), 1),
+            ]
+        );
+        assert_eq!(
+            load_sync_baseline_in_conn(&conn, "Gavin01").unwrap(),
+            Some(vec!["云端用户词".into(), "冲突升级词".into()])
         );
     }
 }

@@ -125,6 +125,14 @@ pub struct Strings {
     pub error_feiyin_busy: &'static str,
     /// key 失效 / 被撤销 / 设备不符 / 证书变了 / 本机没配对 ⇒ 要重新配对。
     pub error_feiyin_repair: &'static str,
+    /// 6 位数字配对码错误。
+    pub error_feiyin_pair_code: &'static str,
+    /// 用户 ID 缺失或不符合格式要求。
+    pub error_feiyin_user_id: &'static str,
+    /// 终端已绑定其他用户 ID。
+    pub error_feiyin_user_mismatch: &'static str,
+    /// 设备 ID / 名称异常。
+    pub error_feiyin_device_info: &'static str,
     pub error_model_init: &'static str,
     pub error_microphone: &'static str,
     pub error_mic_muted: &'static str,
@@ -259,6 +267,10 @@ static ZH: Strings = Strings {
     error_feiyin_restarted: "识别服务刚刚重启，请再说一遍。",
     error_feiyin_busy: "识别服务正忙或已暂停，请稍后再试。",
     error_feiyin_repair: "识别服务需要重新配对，请到设置里粘贴新的连接码。",
+    error_feiyin_pair_code: "配对码错误，请核对识别服务里的 6 位数字配对码后重试。",
+    error_feiyin_user_id: "用户 ID 格式无效，请填写字母开头的 1～12 位字母或数字。",
+    error_feiyin_user_mismatch: "当前终端已绑定其他用户 ID，请在设置里重新配对。",
+    error_feiyin_device_info: "本机设备信息异常，请在设置里重新配对。",
     error_model_init: "语音模型初始化失败。",
     error_microphone: "麦克风不可用。",
     error_mic_muted: "麦克风已静音，请取消静音后重试。",
@@ -385,6 +397,10 @@ static ZH_TW: Strings = Strings {
     error_feiyin_restarted: "識別服務剛剛重新啟動，請再說一遍。",
     error_feiyin_busy: "識別服務正忙或已暫停，請稍後再試。",
     error_feiyin_repair: "識別服務需要重新配對，請到設定裡貼上新的連線碼。",
+    error_feiyin_pair_code: "配對碼錯誤，請核對識別服務裡的 6 位數字配對碼後重試。",
+    error_feiyin_user_id: "用戶 ID 格式無效，請填寫字母開頭的 1～12 位字母或數字。",
+    error_feiyin_user_mismatch: "目前終端已綁定其他用戶 ID，請在設定裡重新配對。",
+    error_feiyin_device_info: "本機裝置資訊異常，請在設定裡重新配對。",
     error_model_init: "語音模型初始化失敗。",
     error_microphone: "麥克風不可用。",
     error_mic_muted: "麥克風已靜音，請取消靜音後重試。",
@@ -510,6 +526,10 @@ static EN: Strings = Strings {
     error_feiyin_restarted: "The recognition service just restarted. Please say it again.",
     error_feiyin_busy: "The recognition server is busy or paused. Try again later.",
     error_feiyin_repair: "Please pair with the recognition server again in Settings.",
+    error_feiyin_pair_code: "Incorrect pairing code. Check the 6-digit code in flashasr and try again.",
+    error_feiyin_user_id: "Invalid User ID. Use 1-12 letters or digits starting with a letter.",
+    error_feiyin_user_mismatch: "This terminal is bound to another User ID. Please pair again in Settings.",
+    error_feiyin_device_info: "Invalid device identifier. Please pair again in Settings.",
     error_model_init: "Speech model initialization failed.",
     error_microphone: "Microphone is unavailable.",
     error_mic_muted: "Microphone is muted. Please unmute and try again.",

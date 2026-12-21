@@ -1,34 +1,36 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""飞音识别服务 · Python 参考客户端（ASR-SERVER-491 S11）
+"""flashasr 识别服务 · Python 参考与测试客户端（API.md 0.1.0 / protocol=1）
 
-契约：docs/ASR-PROTOCOL.md（下称“文档”）。只用 Python 标准库，自带最小 WebSocket(RFC 6455) 实现。
-代码里的 `# §x.y` 注释指向文档章节。它同时是服务端的端到端冒烟测试。
+契约：API.md（flashasr 0.1.0）。只用 Python 标准库，自带最小 WebSocket(RFC 6455) 与 HTTP Client。
+同时覆盖：配对码解析、pair-terminal 绑定、get-wordbook / update-wordbook、GET /v1/status、
+POST /v1/profile/voiceprint/reset、run-task（含 user_id/device_id/word_times）及 ≤20s Ping 保活。
 
 用法示例
 --------
-1) 用连接码（二维码的文字版）识别一个 16k 单声道 16 位 WAV：
-    py -3 feiyin_asr_client.py --code "feiyin-asr://pair?v=1&lan=192.168.1.5:7860&key=ABCD...&fp=3f9a..." --wav a.wav
+1) 用连接码 + 用户ID + 6位配对码 完成首次终端绑定（推荐在 10 分钟配对窗内执行）：
+    python3 feiyin_asr_client.py --code "flash-asr://pair?v=1&lan=192.168.1.5:7860&key=...&fp=..." \
+        --user-id Gavin01 --pair --pair-code 482910
 
-2) 手输地址 + key + 指纹，只走外网，裸 PCM，不等实时节奏：
-    py -3 feiyin_asr_client.py --wan asr.example.com:7860 --key ABCD-EFGH-... --fp 3f9a... --mode wan --pcm a.pcm --fast
+2) 识别一个 16k 单声道 16 位 WAV：
+    python3 feiyin_asr_client.py --code "flash-asr://pair?v=1&..." --user-id Gavin01 --wav a.wav
 
-3) 指纹未知：先只做 TLS 握手取回证书指纹（不发 key），与服务端设置页的指纹核对后再填 --fp：
-    py -3 feiyin_asr_client.py --lan 192.168.1.5 --probe
-
-4) 带参数 / 机器可读输出：
-    py -3 feiyin_asr_client.py --code "..." --wav a.wav --translate --no-itn --vocab 飞音,LiveKit --json
+3) 查询服务端状态 / 清空当前用户声纹 / 词库读写：
+    python3 feiyin_asr_client.py --code "flash-asr://pair?..." --status
+    python3 feiyin_asr_client.py --code "flash-asr://pair?..." --reset-voiceprint
+    python3 feiyin_asr_client.py --code "flash-asr://pair?..." --user-id Gavin01 --get-wordbook
+    python3 feiyin_asr_client.py --code "flash-asr://pair?..." --user-id Gavin01 --update-wordbook "飞音,FlashASR"
 
 退出码
 ------
-    0  成功（收到 task-finished）
-    2  参数 / 连接码错误（含手输缺指纹却不是 --probe：§1.2 未经确认的指纹不得带 key 连接）
-    3  收到 task-failed（错误码打印到 stderr）
-    4  升级握手被拒（HTTP 401 InvalidKey/KeyExpired/KeyRevoked，503 ServicePaused，或其它非 101）
-    5  证书指纹不符（§2.2；此时没有发出任何升级请求，key 未泄露）
-    6  网络不通 / 超时 / 连接被服务端直接断开（§2.3 末行：不要循环重连）
-    7  音频文件格式不合格（--wav 必须 16k 单声道 16 位；不做重采样）
-    8  协议异常（连接在 task-finished 之前被关闭、收到无法解析的消息等）
+    0  成功
+    2  参数 / 连接码 / user_id / pair_code 错误（含手输缺指纹却不是 --probe）
+    3  收到 task-failed（错误码与提示打印到 stderr）
+    4  HTTP/WS 握手或接口被拒（401 InvalidKey/KeyExpired/KeyRevoked，503 ServicePaused，protocol 不匹配等）
+    5  证书指纹不符（§4.2；此时没有发出任何请求，key 未泄露）
+    6  网络不通 / 超时 / 连接被服务端直接断开
+    7  音频文件格式不合格（--wav 必须 16k 单声道 16 位）
+    8  协议异常（连接意外断开、收到无法解析的消息等）
 """
 import argparse
 import base64
@@ -36,12 +38,14 @@ import hashlib
 import ipaddress
 import json
 import os
+import platform
 import re
 import secrets
 import select
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -59,18 +63,24 @@ EXIT_NETWORK = 6
 EXIT_AUDIO = 7
 EXIT_PROTOCOL = 8
 
-DEFAULT_PORT = 7860                 # §1.1 缺端口补 7860
-PAIR_PREFIX = "feiyin-asr://pair?"  # §1.1
-HANDSHAKE_TIMEOUT = 10.0            # §2.3 TLS + 升级须在 10 秒内完成
+DEFAULT_PORT = 7860                    # §3.1 缺端口补 7860
+SUPPORTED_PROTOCOL = 1                 # §7.1 protocol=1
+PAIR_PREFIX = "flash-asr://pair?"      # §3.1 新版连接码前缀
+HANDSHAKE_TIMEOUT = 10.0               # §4.4 TLS + 升级须在 10 秒内完成
 TCP_PROBE_TIMEOUT = 5.0
-WAN_GRACE = 0.3                     # §2.1 外网先通后再等内网 300ms
-FRAME_MS = 100                      # §4.2 建议每帧 100ms
-SAMPLE_RATE = 16000                 # §4.1 一期只收 16000
+WAN_GRACE = 0.3                        # §2.1 外网先通后再等内网 300ms
+PING_INTERVAL = 20.0                   # §4.4 ≤30 秒保活 Ping（含等终稿阶段）
+FRAME_MS = 100                         # §5.4 建议每帧 100ms
+SAMPLE_RATE = 16000                    # §5.4 只收 16000
 FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000  # 3200 字节
-MAX_MESSAGE = 1 << 20               # §3 单条消息上限 1MB
+MAX_MESSAGE = 1 << 20                  # §4.4 单条消息上限 1 MiB
 DEFAULT_DEVICE_NAME = "python-ref-client"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 §1.3
 ID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".feiyin-client.json")
+
+USER_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,11}$")
+PAIR_CODE_RE = re.compile(r"^\d{6}$")
+DEVICE_ID_RE = re.compile(r"^[!-~]{1,32}$")
 
 
 # ---------------------------------------------------------------- 异常
@@ -95,7 +105,7 @@ class FingerprintMismatch(ClientError):
     exit_code = EXIT_FP_MISMATCH
 
     def __init__(self, expected, actual):
-        super().__init__(f"证书指纹不符：配对时为 {expected}，实际为 {actual}。服务端证书变了，需要重新配对（§2.2）")
+        super().__init__(f"证书指纹不符：配对时为 {expected}，实际为 {actual}。服务端证书变了，需要重新配对（§4.2）")
         self.expected, self.actual = expected, actual
 
 
@@ -104,7 +114,7 @@ class HandshakeRejected(ClientError):
 
     def __init__(self, status, body):
         self.status, self.body = status, body
-        super().__init__(f"升级握手被拒：HTTP {status}，错误码/正文：{body or '(空)'}")
+        super().__init__(f"请求被拒绝：HTTP {status}，错误码/正文：{body or '(空)'}")
 
 
 class WebSocketClosed(ClientError):
@@ -115,7 +125,7 @@ class WebSocketClosed(ClientError):
         super().__init__(f"连接被对端关闭（code={code}, reason={reason!r}）")
 
 
-# ================================================================ 配对 §1
+# ================================================================ 配对与校验 §3
 class Pairing:
     """配对结果：lan/wan 已规整为 `主机:端口`（空串 = 没有），key 已规整，fp 为小写 64 位十六进制（可空）。"""
 
@@ -126,14 +136,21 @@ class Pairing:
         return f"Pairing(lan={self.lan!r}, wan={self.wan!r}, key=<{len(self.key)}字符>, fp={self.fp!r})"
 
 
+def is_valid_user_id(user_id):
+    return bool(USER_ID_RE.fullmatch((user_id or "").strip()))
+
+
+def is_valid_pair_code(pair_code):
+    return bool(PAIR_CODE_RE.fullmatch((pair_code or "").strip()))
+
+
 def normalize_key(key):
-    """§1.2：去掉所有空白和 `-`，转大写。"""
+    """§3.2：去掉所有空白和 `-`，转大写。"""
     return re.sub(r"[\s\-]+", "", key or "").upper()
 
 
 def normalize_fp(fp):
-    """§1.1：64 位十六进制，统一小写。
-    （网关实现还容忍冒号/空白分隔，见 asr_shared/remote.rs；文档未写，此处同样宽容。）"""
+    """§3.1：64 位十六进制，统一小写（容忍空白和冒号）。"""
     fp = re.sub(r"[\s:]+", "", fp or "").lower()
     if not re.fullmatch(r"[0-9a-f]{64}", fp):
         raise UsageError("指纹必须是 64 位十六进制（证书 DER 的 SHA-256）")
@@ -141,7 +158,7 @@ def normalize_fp(fp):
 
 
 def normalize_endpoint(s):
-    """§1.1：`主机:端口`；缺端口补 7860；IPv6 须带方括号。空串返回空串。"""
+    """§3.1：`主机:端口`；缺端口补 7860；IPv6 须带方括号。空串返回空串。"""
     s = (s or "").strip()
     if not s:
         return ""
@@ -186,34 +203,39 @@ def split_endpoint(ep):
 def _finish_pairing(lan, wan, key, fp, *, need_key, need_fp):
     lan, wan = normalize_endpoint(lan), normalize_endpoint(wan)
     if not lan and not wan:
-        raise UsageError("内网 / 外网地址至少要有一个（§1.1）")
+        raise UsageError("内网 / 外网地址至少要有一个（§3.1）")
     key = normalize_key(key)
     if need_key and not key:
-        raise UsageError("缺少 key（§1.1）")
+        raise UsageError("缺少 key（§3.1）")
     fp = normalize_fp(fp) if (fp or "").strip() else ""
     if need_fp and not fp:
-        raise UsageError("连接码缺少 fp（§1.1 fp 必有）")
+        raise UsageError("连接码缺少 fp（§3.1 fp 必有）")
     return Pairing(lan, wan, key, fp)
 
 
 def parse_pair_uri(code):
-    """§1.1：解析 `feiyin-asr://pair?v=1&lan=..&wan=..&key=..&fp=..`。
-    百分号解码；未知字段忽略；v 必须是 1（否则拒绝并提示升级）；fp、key 必有；lan/wan 二选一。"""
+    """§3.1：解析 `flash-asr://pair?v=1&lan=..&wan=..&key=..&fp=..`。"""
     code = (code or "").strip()
     if not code.startswith(PAIR_PREFIX):
-        raise UsageError("不是飞音连接码（应以 feiyin-asr://pair? 开头）")
+        raise UsageError(f"不是飞音连接码（应以 {PAIR_PREFIX} 开头）")
     fields = {}
     for kv in code[len(PAIR_PREFIX):].split("&"):
         k, _, v = kv.partition("=")
-        fields[k] = unquote(v)  # 先解码（§1.1）；后出现的同名字段覆盖先出现的，与网关一致
-    if fields.get("v") != "1":
-        raise UsageError(f"连接码版本 v={fields.get('v')!r} 不认识（当前只认 1），请升级客户端（§1.1）")
-    return _finish_pairing(fields.get("lan", ""), fields.get("wan", ""), fields.get("key", ""),
-                           fields.get("fp", ""), need_key=True, need_fp=True)
+        fields[k] = unquote(v)
+    if fields.get("v") != str(SUPPORTED_PROTOCOL):
+        raise UsageError(f"连接码版本 v={fields.get('v')!r} 不支持（当前支持 {SUPPORTED_PROTOCOL}），请升级客户端（§3.1）")
+    return _finish_pairing(
+        fields.get("lan", ""),
+        fields.get("wan", ""),
+        fields.get("key", ""),
+        fields.get("fp", ""),
+        need_key=True,
+        need_fp=True,
+    )
 
 
 def pairing_from_args(args):
-    """--code 与 --lan/--wan/--key/--fp 二选一。手输时指纹可空（§1.2）。"""
+    """--code 与 --lan/--wan/--key/--fp 二选一。手输时指纹可空（§3.2）。"""
     manual = any([args.lan, args.wan, args.key, args.fp])
     if args.code and manual:
         raise UsageError("--code 与 --lan/--wan/--key/--fp 只能二选一")
@@ -221,28 +243,116 @@ def pairing_from_args(args):
         return parse_pair_uri(args.code)
     if not manual:
         raise UsageError("需要 --code，或 --lan/--wan 配合 --key（--probe 时可不给 key）")
-    # probe 只握手不发 key（§1.2），所以 probe 时 key 可省
-    return _finish_pairing(args.lan or "", args.wan or "", args.key or "", args.fp or "",
-                           need_key=not args.probe, need_fp=False)
+    return _finish_pairing(
+        args.lan or "",
+        args.wan or "",
+        args.key or "",
+        args.fp or "",
+        need_key=not args.probe,
+        need_fp=False,
+    )
 
 
-# ================================================================ 本机身份 §1.4
-def load_device_id(path=ID_FILE):
-    """§1.4：首次随机生成 16 位字母数字，存本地，之后永久不变。"""
+# ================================================================ 本机身份 §3.3
+def _user_backup_device_id_path():
+    sysname = platform.system().lower()
+    if sysname == "windows":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sysname == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "feiyin-ime", "client-device-id")
+
+
+def _hardware_fingerprint_id():
+    """基于 CPU + 主板硬件标识生成稳定 16 位小写十六进制 ID；取不到时返回 None。"""
+    parts = []
+    sysname = platform.system().lower()
+    try:
+        if sysname == "linux":
+            for p in (
+                "/sys/class/dmi/id/board_serial",
+                "/sys/class/dmi/id/product_uuid",
+                "/etc/machine-id",
+            ):
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                        val = f.read().strip()
+                    if val:
+                        parts.append(val)
+        elif sysname == "darwin":
+            r = subprocess.run(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if r.returncode == 0 and r.stdout:
+                m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', r.stdout)
+                if m:
+                    parts.append(m.group(1).strip())
+        elif sysname == "windows":
+            r = subprocess.run(
+                ["wmic", "baseboard", "get", "serialnumber"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if r.returncode == 0 and r.stdout:
+                parts.append(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not parts:
+        return None
+    joined = "|".join(parts)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+
+
+def load_device_id(path=ID_FILE, backup_path=None):
+    """§3.3：优先从主路径（或用户目录备份）加载已有 device_id，否则按硬件标识（回退随机）生成 16 位 ID 并双备份。"""
+    if backup_path is None and path == ID_FILE:
+        backup_path = _user_backup_device_id_path()
+
+    # 1. 主文件
     try:
         with open(path, "r", encoding="utf-8") as f:
             did = str(json.load(f).get("device_id", "")).strip()
-        if did:
+        if did and DEVICE_ID_RE.fullmatch(did):
             return did
     except (OSError, ValueError, AttributeError):
         pass
-    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-    did = "".join(secrets.choice(alphabet) for _ in range(16))
+
+    # 2. 用户配置目录备份
+    did = ""
+    if backup_path:
+        try:
+            with open(backup_path, "r", encoding="utf-8") as f:
+                cand = f.read().strip()
+            if cand and DEVICE_ID_RE.fullmatch(cand):
+                did = cand
+        except OSError:
+            pass
+
+    # 3. 硬件指纹 / 随机兜底（16 位小写 [a-z0-9]）
+    if not did:
+        did = _hardware_fingerprint_id() or "".join(
+            secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(16)
+        )
+
     try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"device_id": did}, f)
     except OSError as e:
-        print(f"[警告] 无法保存 device_id 到 {path}: {e}（下次会换新 id，key 会因 DeviceMismatch 失效）", file=sys.stderr)
+        print(f"[警告] 无法保存 device_id 到 {path}: {e}（下次可能因 DeviceMismatch 失效）", file=sys.stderr)
+
+    if backup_path:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(backup_path)), exist_ok=True)
+            with open(backup_path, "w", encoding="utf-8") as f:
+                f.write(did)
+        except OSError:
+            pass
+
     return did
 
 
@@ -251,7 +361,6 @@ OP_CONT, OP_TEXT, OP_BIN, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 
 
 
 def apply_mask(data, key):
-    """RFC 6455 §5.3：data[i] ^= key[i % 4]。用大整数异或，1MB 也很快。"""
     n = len(data)
     if n == 0:
         return b""
@@ -260,8 +369,6 @@ def apply_mask(data, key):
 
 
 def encode_frame(opcode, payload=b"", *, mask=True, fin=True, mask_key=None):
-    """编码一帧。客户端 -> 服务端的帧必须 mask=True（RFC 6455 §5.1）；服务端帧不掩码（测试假网关用）。
-    长度：<126 一字节；<65536 用 126+2 字节；否则 127+8 字节。"""
     b0 = (0x80 if fin else 0) | opcode
     n = len(payload)
     mbit = 0x80 if mask else 0
@@ -278,7 +385,6 @@ def encode_frame(opcode, payload=b"", *, mask=True, fin=True, mask_key=None):
 
 
 def read_frame(read_exact):
-    """从 read_exact(n)->bytes 读一帧，返回 (fin, opcode, payload)；自动处理掩码与 126/127 扩展长度。"""
     b0, b1 = read_exact(2)
     fin = bool(b0 & 0x80)
     if b0 & 0x70:
@@ -292,7 +398,7 @@ def read_frame(read_exact):
         (n,) = struct.unpack("!Q", read_exact(8))
     if opcode >= 0x8 and (n > 125 or not fin):
         raise ClientError("非法控制帧（过长或被分片）")
-    if n > MAX_MESSAGE * 4:  # 防御：对端声称超大帧时不去分配
+    if n > MAX_MESSAGE * 4:
         raise ClientError(f"帧过大：{n} 字节")
     key = read_exact(4) if masked else None
     payload = read_exact(n) if n else b""
@@ -302,22 +408,18 @@ def read_frame(read_exact):
 
 
 def ws_accept_key(client_key):
-    """RFC 6455 §4.2.2：base64(sha1(Sec-WebSocket-Key + GUID))。"""
     return base64.b64encode(hashlib.sha1((client_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
 
 
 class WebSocket:
-    """已完成升级握手的连接。发送加锁（音频线程与主线程回 Pong 可能同时发）。"""
+    """已完成升级握手的连接。发送加锁，支持并发 Ping 保活与音视频收发。"""
 
-    def __init__(self, sock, leftover=b"", timeout=60.0):
+    def __init__(self, sock, leftover=b"", timeout=65.0):
         self.sock = sock
-        self.timeout = timeout          # 连续这么久收不到任何字节 ⇒ socket.timeout
+        self.timeout = timeout
         self._buf = bytearray(leftover)
         self._io_lock = threading.Lock()
         self._closed = False
-        # 音频线程发、主线程收，会并发使用同一个 SSLSocket；OpenSSL 的 TLS1.3 读写互相牵连，
-        # 裸并发会偶发 WSAEWOULDBLOCK(10035)。所以：套接字置为非阻塞，每次真正的 send/recv 都在
-        # 同一把锁里做，等待就绪放在锁外（select / 短睡眠）。
         sock.settimeout(0.0)
 
     def _wait_readable(self, deadline):
@@ -350,7 +452,7 @@ class WebSocket:
         return out
 
     def _send(self, opcode, payload=b""):
-        view = memoryview(encode_frame(opcode, payload, mask=True))  # 客户端帧必须掩码
+        view = memoryview(encode_frame(opcode, payload, mask=True))
         deadline = time.monotonic() + max(self.timeout, 10.0)
         while view:
             with self._io_lock:
@@ -366,17 +468,20 @@ class WebSocket:
     def send_text(self, text):
         self._send(OP_TEXT, text.encode("utf-8"))
 
+    def send_json(self, obj):
+        self.send_text(json.dumps(obj, ensure_ascii=False))
+
     def send_binary(self, data):
         self._send(OP_BIN, data)
 
     def send_ping(self, data=b""):
-        self._send(OP_PING, data)  # §3 空闲保活
+        self._send(OP_PING, data)
 
     def close(self, code=1000):
         if not self._closed:
             self._closed = True
             try:
-                self._send(OP_CLOSE, struct.pack("!H", code))  # §4.4 直接关连接即取消
+                self._send(OP_CLOSE, struct.pack("!H", code))
             except OSError:
                 pass
         try:
@@ -385,8 +490,6 @@ class WebSocket:
             pass
 
     def recv_message(self):
-        """收一条完整消息，返回 (OP_TEXT|OP_BIN, bytes)。
-        Ping 自动回 Pong；Pong 忽略；Close 回显后抛 WebSocketClosed；支持分片续帧。"""
         msg_op, parts, total = None, [], 0
         while True:
             fin, op, payload = read_frame(self._read_exact)
@@ -423,12 +526,11 @@ class WebSocket:
 
 
 def _read_http_head(sock):
-    """读到 \\r\\n\\r\\n 为止，返回 (状态码, 头字典(小写键), 已多读的字节)。"""
     buf = b""
     while b"\r\n\r\n" not in buf:
         chunk = sock.recv(4096)
         if not chunk:
-            raise NetworkError("升级握手时连接被服务端断开（可能被锁定，§2.3）")
+            raise NetworkError("HTTP/WS 握手时连接被服务端断开（可能因连续鉴权失败被锁定，§4.3）")
         buf += chunk
         if len(buf) > 65536:
             raise ClientError("HTTP 响应头过长")
@@ -444,33 +546,39 @@ def _read_http_head(sock):
     return int(m.group(1)), headers, rest
 
 
-def ws_upgrade(sock, host_header, key, path="/"):
-    """§2.3：发升级请求（Authorization: Bearer <key>）并校验 101 与 Sec-WebSocket-Accept。
-    非 101 抛 HandshakeRejected(status, 正文错误码)。调用方必须已通过指纹比对（§2.2）。"""
-    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-    req = (f"GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-           f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
-           f"Authorization: Bearer {key}\r\n\r\n")
-    sock.sendall(req.encode("ascii"))
-    status, headers, rest = _read_http_head(sock)
-    if status != 101:
-        # 401/503：正文是错误码（InvalidKey/KeyExpired/KeyRevoked/ServicePaused，§2.3）
-        body = rest
-        try:
-            want = int(headers.get("content-length", "-1"))
-            while want >= 0 and len(body) < want:
+def _read_http_body(sock, headers, rest, max_fallback=8192):
+    body = rest
+    try:
+        want = int(headers.get("content-length", "-1"))
+        while want >= 0 and len(body) < want:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            body += chunk
+        if want >= 0:
+            body = body[:want]
+        else:
+            while len(body) < max_fallback:
                 chunk = sock.recv(4096)
                 if not chunk:
                     break
                 body += chunk
-            if want < 0:  # 没有 Content-Length：读到对端关闭或超时
-                while len(body) < 4096:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    body += chunk
-        except OSError:
-            pass
+    except OSError:
+        pass
+    return body
+
+
+def ws_upgrade(sock, host_header, key, path="/"):
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        f"GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+        f"Authorization: Bearer {key}\r\n\r\n"
+    )
+    sock.sendall(req.encode("ascii"))
+    status, headers, rest = _read_http_head(sock)
+    if status != 101:
+        body = _read_http_body(sock, headers, rest, max_fallback=4096)
         raise HandshakeRejected(status, body.decode("utf-8", "replace").strip())
     if headers.get("sec-websocket-accept", "") != ws_accept_key(ws_key):
         raise ClientError("Sec-WebSocket-Accept 校验失败（对端不是合规的 WebSocket 服务端）")
@@ -479,9 +587,8 @@ def ws_upgrade(sock, host_header, key, path="/"):
     return WebSocket(sock, rest)
 
 
-# ================================================================ 连接 §2
+# ================================================================ 连接与 HTTP §4 / §7
 def tcp_probe(endpoint, timeout=TCP_PROBE_TIMEOUT):
-    """§2.1：只试 TCP 连接（不带 key，不做 TLS）。"""
     host, port = split_endpoint(endpoint)
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -491,9 +598,6 @@ def tcp_probe(endpoint, timeout=TCP_PROBE_TIMEOUT):
 
 
 def pick_endpoint(pairing, mode="auto", probe=tcp_probe, wan_grace=WAN_GRACE):
-    """§2.1：选地址，返回 (label, endpoint)。
-    lan/wan：直接用指定的；auto：两地址同时试 TCP，内网通了用内网；外网先通则再等内网 wan_grace 秒，
-    内网仍不通才用外网。只有一个地址时不必探测，直接用。"""
     if mode == "lan":
         if not pairing.lan:
             raise UsageError("--mode lan 但没有内网地址")
@@ -507,7 +611,7 @@ def pick_endpoint(pairing, mode="auto", probe=tcp_probe, wan_grace=WAN_GRACE):
     if pairing.wan and not pairing.lan:
         return "wan", pairing.wan
     eps = {"lan": pairing.lan, "wan": pairing.wan}
-    res = {}  # label -> True/False（缺省 = 还没出结果）
+    res = {}
 
     def work(label):
         res[label] = bool(probe(eps[label]))
@@ -532,7 +636,6 @@ def pick_endpoint(pairing, mode="auto", probe=tcp_probe, wan_grace=WAN_GRACE):
 
 
 def _tls_context():
-    """§2.2：只允许 TLS 1.3；自签证书，不做 CA 校验、不校验主机名（改用钉扎指纹）。"""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -542,7 +645,6 @@ def _tls_context():
 
 
 def tls_connect(endpoint, timeout=HANDSHAKE_TIMEOUT):
-    """TCP + TLS1.3 握手，返回 (ssl_socket, 证书指纹小写hex)。此时还没发任何应用数据。"""
     host, port = split_endpoint(endpoint)
     try:
         raw = socket.create_connection((host, port), timeout=timeout)
@@ -551,7 +653,7 @@ def tls_connect(endpoint, timeout=HANDSHAKE_TIMEOUT):
     try:
         try:
             ipaddress.ip_address(host)
-            sni = None  # IP 不发 SNI
+            sni = None
         except ValueError:
             sni = host
         tls = _tls_context().wrap_socket(raw, server_hostname=sni)
@@ -559,25 +661,26 @@ def tls_connect(endpoint, timeout=HANDSHAKE_TIMEOUT):
         der = tls.getpeercert(binary_form=True)
     except (ssl.SSLError, OSError) as e:
         raw.close()
-        raise NetworkError(f"TLS 1.3 握手失败：{e}（服务端未开 TLS1.3，或同一 IP 连续 5 次鉴权失败被锁 10 分钟，§2.3）")
+        raise NetworkError(f"TLS 1.3 握手失败：{e}（服务端未开 TLS1.3，或同一 IP 连续 5 次鉴权失败被锁 10 分钟，§4.3）")
     return tls, hashlib.sha256(der).hexdigest()
 
 
 def probe_fingerprint(endpoint, timeout=HANDSHAKE_TIMEOUT):
-    """§1.2 / --probe：只握手取回证书指纹，不发 key。"""
     tls, fp = tls_connect(endpoint, timeout)
     tls.close()
     return fp
 
 
-def connect_pinned(endpoint, key, expected_fp, timeout=HANDSHAKE_TIMEOUT):
-    """TLS 握手 -> 钉扎指纹 -> 升级。返回 WebSocket。"""
+def _connect_pinned_tls(endpoint, expected_fp, timeout=HANDSHAKE_TIMEOUT):
     tls, actual = tls_connect(endpoint, timeout)
-    # §2.2 顺序硬要求：指纹比对通过之后才能发 WebSocket 升级请求。
-    # key 在升级请求头里，先发后验等于把 key 交给中间人；所以不符就关连接，升级请求一个字节都不发。
     if actual.lower() != expected_fp.lower():
         tls.close()
         raise FingerprintMismatch(expected_fp.lower(), actual)
+    return tls
+
+
+def connect_pinned(endpoint, key, expected_fp, timeout=HANDSHAKE_TIMEOUT):
+    tls = _connect_pinned_tls(endpoint, expected_fp, timeout)
     try:
         return ws_upgrade(tls, endpoint, key)
     except (HandshakeRejected, ClientError):
@@ -588,41 +691,159 @@ def connect_pinned(endpoint, key, expected_fp, timeout=HANDSHAKE_TIMEOUT):
         raise NetworkError(f"升级握手时网络错误：{e}")
 
 
-# ================================================================ 消息 §4
-def build_run_task(task_id, device_id, device_name, *, itn=True, punct=True, translate=False, vocab=None):
-    """§4.1 run-task。字段名与文档一致；vocabulary 仅在给了热词时出现。"""
+def http_json_pinned(endpoint, method, path, key, expected_fp, timeout=HANDSHAKE_TIMEOUT):
+    """§7：先钉扎指纹，再发 HTTP 请求；解析 JSON 响应或抛 HandshakeRejected。"""
+    tls = _connect_pinned_tls(endpoint, expected_fp, timeout)
+    try:
+        req = (
+            f"{method} {path} HTTP/1.1\r\nHost: {endpoint}\r\n"
+            f"Authorization: Bearer {key}\r\n"
+            + ("Content-Length: 0\r\n" if method == "POST" else "")
+            + "Connection: close\r\n\r\n"
+        )
+        tls.sendall(req.encode("ascii"))
+        status, headers, rest = _read_http_head(tls)
+        body = _read_http_body(tls, headers, rest)
+        text = body.decode("utf-8", "replace").strip()
+        if status != 200:
+            code = text
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict) and parsed.get("error"):
+                    code = str(parsed["error"])
+            except ValueError:
+                pass
+            raise HandshakeRejected(status, code)
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            raise ClientError(f"{path} 响应不是合法 JSON：{e}")
+        if not isinstance(data, dict):
+            raise ClientError(f"{path} 响应不是 JSON 对象")
+        return data
+    except (HandshakeRejected, ClientError):
+        raise
+    except OSError as e:
+        raise NetworkError(f"请求 {path} 时网络错误：{e}")
+    finally:
+        try:
+            tls.close()
+        except OSError:
+            pass
+
+
+def fetch_status(endpoint, key, expected_fp, timeout=HANDSHAKE_TIMEOUT):
+    """§7.1：请求 `GET /v1/status` 并校对 `protocol` 版本。"""
+    data = http_json_pinned(endpoint, "GET", "/v1/status", key, expected_fp, timeout)
+    proto = data.get("protocol")
+    if proto is not None and proto != SUPPORTED_PROTOCOL:
+        raise HandshakeRejected(
+            426, f"ProtocolMismatch (server protocol={proto}, client supports {SUPPORTED_PROTOCOL})"
+        )
+    return data
+
+
+def reset_voiceprint(endpoint, key, expected_fp, timeout=HANDSHAKE_TIMEOUT):
+    """§7.2：请求 `POST /v1/profile/voiceprint/reset` 清空当前用户声纹。"""
+    return http_json_pinned(endpoint, "POST", "/v1/profile/voiceprint/reset", key, expected_fp, timeout)
+
+
+# ================================================================ 消息 §5
+def _feiyin_identity(user_id, device_id, device_name, pair_code=None):
+    info = {
+        "user_id": user_id,
+        "device_id": device_id,
+        "device_name": device_name,
+    }
+    if pair_code:
+        info["pair_code"] = str(pair_code).strip()
+    return info
+
+
+def build_pair_terminal(task_id, user_id, device_id, device_name, pair_code):
+    """§5.6.1 (1)：pair-terminal。"""
+    return {
+        "header": {"action": "pair-terminal", "task_id": task_id},
+        "payload": {
+            "feiyin": _feiyin_identity(user_id, device_id, device_name, pair_code=pair_code),
+        },
+    }
+
+
+def build_get_wordbook(task_id, user_id, device_id, device_name):
+    """§5.6.1 (3)：get-wordbook。"""
+    return {
+        "header": {"action": "get-wordbook", "task_id": task_id},
+        "payload": {"feiyin": _feiyin_identity(user_id, device_id, device_name)},
+    }
+
+
+def build_update_wordbook(task_id, user_id, device_id, device_name, user_words):
+    """§5.6.1 (2)：update-wordbook（绝不发送 system_words）。"""
+    return {
+        "header": {"action": "update-wordbook", "task_id": task_id},
+        "payload": {
+            "feiyin": _feiyin_identity(user_id, device_id, device_name),
+            "user_words": list(user_words),
+        },
+    }
+
+
+def build_run_task(
+    task_id,
+    user_id,
+    device_id,
+    device_name,
+    *,
+    itn=True,
+    punct=True,
+    translate=False,
+    word_times=True,
+    pair_code=None,
+    vocab=None,
+):
+    """§5.3 run-task。"""
+    feiyin = _feiyin_identity(user_id, device_id, device_name, pair_code=pair_code)
+    feiyin["word_times"] = bool(word_times)
     params = {
         "format": "pcm",
         "sample_rate": SAMPLE_RATE,
         "inverse_text_normalization_enabled": bool(itn),
         "punctuation_prediction_enabled": bool(punct),
         "translation_enabled": bool(translate),
-        "feiyin": {"device_id": device_id, "device_name": device_name},
+        "feiyin": feiyin,
     }
     if vocab:
         params["vocabulary"] = list(vocab)
     return {
         "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
-        "payload": {"task_group": "audio", "task": "asr", "function": "recognition",
-                    "model": "feiyin-local", "input": {}, "parameters": params},
+        "payload": {
+            "task_group": "audio",
+            "task": "asr",
+            "function": "recognition",
+            "model": "flashasr",
+            "input": {},
+            "parameters": params,
+        },
     }
 
 
 def build_finish_task(task_id):
-    """§4.3 finish-task。"""
-    return {"header": {"action": "finish-task", "task_id": task_id, "streaming": "duplex"},
-            "payload": {"input": {}}}
+    return {
+        "header": {"action": "finish-task", "task_id": task_id, "streaming": "duplex"},
+        "payload": {"input": {}},
+    }
 
 
-# ================================================================ 音频 §4.2
+# ================================================================ 音频 §5.4
 def load_wav_pcm(path):
-    """读 WAV，必须 16k / 单声道 / 16 位，否则 AudioFormatError（不做重采样）。返回裸 PCM。"""
     try:
         with wave.open(path, "rb") as w:
             ch, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
             if (ch, width, rate) != (1, 2, SAMPLE_RATE):
                 raise AudioFormatError(
-                    f"WAV 必须是 16kHz 单声道 16 位（§4.2），当前是 {rate}Hz / {ch} 声道 / {width * 8} 位；本客户端不重采样")
+                    f"WAV 必须是 16kHz 单声道 16 位（§5.4），当前是 {rate}Hz / {ch} 声道 / {width * 8} 位；本客户端不重采样"
+                )
             return w.readframes(w.getnframes())
     except (wave.Error, EOFError) as e:
         raise AudioFormatError(f"不是可读的 PCM WAV 文件：{e}")
@@ -631,14 +852,13 @@ def load_wav_pcm(path):
 
 
 def load_pcm(path):
-    """裸 16k s16le。"""
     try:
         with open(path, "rb") as f:
             data = f.read()
     except OSError as e:
         raise AudioFormatError(f"读不了音频文件：{e}")
     if len(data) % 2:
-        data = data[:-1]  # 16 位采样必须偶数字节
+        data = data[:-1]
     return data
 
 
@@ -653,19 +873,16 @@ class Printer:
         self.as_json = as_json
         self.out = out or sys.stdout
         self.err = err or sys.stderr
-        self._inline = False  # 终端上的预览行是否还没换行
+        self._inline = False
         self._tty = (not as_json) and hasattr(self.out, "isatty") and self.out.isatty()
 
     def log(self, msg):
-        """进度说明走 stderr，不污染 --json 的 stdout。"""
         print(msg, file=self.err)
 
     def event(self, ev):
-        """--json：每个事件原样一行。"""
         print(json.dumps(ev, ensure_ascii=False), file=self.out, flush=True)
 
     def preview(self, text, tentative):
-        # §5.2：每条预览整体替换上一条；末尾 tentative 个字还没稳定，用【】标出
         t = max(0, min(int(tentative or 0), len(text)))
         shown = text if t == 0 else f"{text[:-t]}【{text[-t:]}】"
         if self._tty:
@@ -686,8 +903,11 @@ class Printer:
             print("  逐词时间(ms)  词  ts_source", file=self.out)
             for i, w in enumerate(words):
                 src = srcs[i] if i < len(srcs) else "?"
-                print(f"  {w.get('begin_time')}-{w.get('end_time')}  "
-                      f"{w.get('text', '')}{w.get('punctuation', '')}  {src}", file=self.out)
+                print(
+                    f"  {w.get('begin_time')}-{w.get('end_time')}  "
+                    f"{w.get('text', '')}{w.get('punctuation', '')}  {src}",
+                    file=self.out,
+                )
         for tr in translations or []:
             print(f"[译文 {tr.get('lang')}] {tr.get('text', '')}", file=self.out)
         if usage and "duration" in usage:
@@ -700,9 +920,61 @@ class Printer:
             self._inline = False
 
 
-# ================================================================ 识别流程 §6
+TASK_ERROR_HINTS = {
+    "InvalidKey": "需要重新配对",
+    "KeyExpired": "需要重新配对（配对超时）",
+    "KeyRevoked": "需要重新配对（密钥已被撤销）",
+    "DeviceMismatch": "设备标识与绑定不一致，需要重新配对",
+    "InvalidPairCode": "6 位配对码无效或已过期，请核对后重新配对",
+    "InvalidUserId": "user_id 格式错误（须字母开头 1~12 位字母或数字）",
+    "UserMismatch": "user_id 与该终端已绑定的账号不一致",
+    "MissingDeviceInfo": "缺少有效的 user_id / device_id / device_name",
+    "ServicePaused": "对方已暂停接入，稍后再试",
+    "ServiceBusy": "对方识别通路已满，稍后再试",
+    "ModelNotReady": "对方识别模型尚未就绪",
+    "EngineRestarted": "服务端识别引擎正在重启，可稍后重试",
+    "InternalError": "服务端识别失败，可重试",
+}
+
+
+def _log_task_failed(printer, ev):
+    h = ev.get("header", {})
+    code = h.get("error_code", "?")
+    printer.log(f"[task-failed] {code}: {h.get('error_message', '')}")
+    hint = TASK_ERROR_HINTS.get(code)
+    if hint:
+        printer.log(f"提示：{hint}（§8）")
+
+
+# ================================================================ 管理 RPC & 识别流程 §5 / §6
+def run_ws_rpc(ws, msg, expected_event, printer):
+    """发送管理动作（pair-terminal / get-wordbook / update-wordbook）并等待期望事件。"""
+    tid = msg["header"]["task_id"]
+    ws.send_json(msg)
+    while True:
+        op, data = ws.recv_message()
+        if op != OP_TEXT:
+            continue
+        try:
+            ev = json.loads(data.decode("utf-8"))
+            h = ev["header"]
+            name = h["event"]
+        except (ValueError, KeyError, TypeError):
+            printer.log(f"[协议异常] 无法解析的消息：{data[:200]!r}")
+            return EXIT_PROTOCOL, None
+        ev_tid = h.get("task_id") or ""
+        if ev_tid and ev_tid != tid:
+            continue
+        if printer.as_json:
+            printer.event(ev)
+        if name == "task-failed":
+            _log_task_failed(printer, ev)
+            return EXIT_TASK_FAILED, ev
+        if name == expected_event:
+            return EXIT_OK, ev
+
+
 def stream_audio(ws, pcm, task_id, fast, errors):
-    """独立线程：按 100ms 一帧、实时节奏发音频（§4.2），发完发 finish-task（§4.3）。"""
     try:
         t_next = time.monotonic()
         for frame in iter_frames(pcm):
@@ -712,89 +984,126 @@ def stream_audio(ws, pcm, task_id, fast, errors):
                 delay = t_next - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
-        ws.send_text(json.dumps(build_finish_task(task_id)))
-    except Exception as e:  # 主线程会因连接断开同时报错，这里只留证据
+        ws.send_json(build_finish_task(task_id))
+    except Exception as e:
         errors.append(e)
 
 
-def run_recognition(ws, pcm, args, device_id, device_name, printer):
-    """run-task -> 等 task-started -> 发音频 -> finish-task -> 收事件直到 task-finished/task-failed。返回退出码。"""
-    task_id = uuid.uuid4().hex  # §4.1 每段新生成 32 位十六进制
-    msg = build_run_task(task_id, device_id, device_name, itn=not args.no_itn, punct=not args.no_punct,
-                         translate=args.translate, vocab=args.vocab_list)
-    ws.send_text(json.dumps(msg))
+def _start_ping_keepalive(ws, stop_event, interval=PING_INTERVAL, errors=None):
+    """§4.4：周期发送 WebSocket Ping（包括等终稿阶段），防止 60 秒空闲断连。"""
+    if interval <= 0:
+        return None
+
+    def loop():
+        while not stop_event.wait(interval):
+            try:
+                ws.send_ping(b"keepalive")
+            except Exception as e:
+                if errors is not None:
+                    errors.append(e)
+                return
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
+
+
+def run_recognition(ws, pcm, args, user_id, device_id, device_name, printer, ping_interval=PING_INTERVAL):
+    task_id = uuid.uuid4().hex
+    msg = build_run_task(
+        task_id,
+        user_id,
+        device_id,
+        device_name,
+        itn=not args.no_itn,
+        punct=not args.no_punct,
+        translate=args.translate,
+        word_times=args.word_times,
+        pair_code=(args.pair_code or "").strip() or None,
+        vocab=args.vocab_list,
+    )
+    stop_ping = threading.Event()
+    ping_errors = []
+    pinger = _start_ping_keepalive(ws, stop_ping, ping_interval, ping_errors)
     sender, errors = None, []
-    while True:
-        op, data = ws.recv_message()
-        if op != OP_TEXT:
-            continue  # 服务端不发二进制；忽略
-        try:
-            ev = json.loads(data.decode("utf-8"))
-            name = ev["header"]["event"]
-        except (ValueError, KeyError, TypeError):
-            printer.log(f"[协议异常] 无法解析的消息：{data[:200]!r}")
-            return EXIT_PROTOCOL
-        if printer.as_json:
-            printer.event(ev)
-        if name == "task-started":  # §5.1 收到后才能发音频
-            sender = threading.Thread(target=stream_audio, args=(ws, pcm, task_id, args.fast, errors), daemon=True)
-            sender.start()
-        elif name == "result-generated":  # §5.2
-            out = ev.get("payload", {}).get("output", {})
-            sentence, fy = out.get("sentence", {}), out.get("feiyin", {})
-            if not printer.as_json:
-                if sentence.get("sentence_end"):  # 终稿，只出现一次
-                    printer.final(sentence, fy, out.get("translations"), None)
-                else:  # 预览：text 整体替换，不拼接
-                    printer.preview(sentence.get("text", ""), fy.get("tentative", 0))
-        elif name == "task-finished":  # §5.4
-            if not printer.as_json:
-                usage = ev.get("payload", {}).get("usage") or {}
+    try:
+        ws.send_json(msg)
+        while True:
+            op, data = ws.recv_message()
+            if op != OP_TEXT:
+                continue
+            try:
+                ev = json.loads(data.decode("utf-8"))
+                name = ev["header"]["event"]
+            except (ValueError, KeyError, TypeError):
+                printer.log(f"[协议异常] 无法解析的消息：{data[:200]!r}")
+                return EXIT_PROTOCOL
+            if printer.as_json:
+                printer.event(ev)
+            if name == "task-started":
+                sender = threading.Thread(target=stream_audio, args=(ws, pcm, task_id, args.fast, errors), daemon=True)
+                sender.start()
+            elif name == "result-generated":
+                out = ev.get("payload", {}).get("output", {})
+                sentence, fy = out.get("sentence", {}), out.get("feiyin", {})
+                if not printer.as_json:
+                    if sentence.get("sentence_end"):
+                        printer.final(sentence, fy, out.get("translations"), None)
+                    else:
+                        printer.preview(sentence.get("text", ""), fy.get("tentative", 0))
+            elif name == "task-finished":
+                if not printer.as_json:
+                    usage = ev.get("payload", {}).get("usage") or {}
+                    printer.end_inline()
+                    if "duration" in usage:
+                        print(f"音频时长：{usage['duration']} 秒", file=printer.out)
+                if sender:
+                    sender.join(timeout=2)
+                return EXIT_OK
+            elif name == "task-failed":
                 printer.end_inline()
-                if "duration" in usage:
-                    print(f"音频时长：{usage['duration']} 秒", file=printer.out)
-            if sender:
-                sender.join(timeout=2)
-            return EXIT_OK
-        elif name == "task-failed":  # §5.4
-            printer.end_inline()
-            h = ev.get("header", {})
-            code = h.get("error_code", "?")
-            printer.log(f"[task-failed] {code}: {h.get('error_message', '')}")
-            hint = {
-                "InvalidKey": "需要重新配对", "KeyExpired": "需要重新配对", "KeyRevoked": "需要重新配对",
-                "DeviceMismatch": "需要重新配对", "ServicePaused": "对方已暂停，稍后再试",
-                "ServiceBusy": "对方正忙，稍后再试", "ModelNotReady": "对方识别模型未就绪",
-                "InternalError": "识别失败，可重试",
-            }.get(code)
-            if hint:
-                printer.log(f"提示：{hint}（§5.4）")
-            return EXIT_TASK_FAILED
-        # 其它事件忽略
+                _log_task_failed(printer, ev)
+                return EXIT_TASK_FAILED
+    finally:
+        stop_ping.set()
+        if pinger:
+            pinger.join(timeout=1)
 
 
 # ================================================================ 命令行
 def build_parser():
-    p = argparse.ArgumentParser(description="飞音识别服务 Python 参考客户端（见 docs/ASR-PROTOCOL.md）")
-    p.add_argument("--code", help="连接码 feiyin-asr://pair?...（§1.1）")
+    p = argparse.ArgumentParser(description="flashasr Python 参考客户端（API.md 0.1.0 / protocol=1）")
+    p.add_argument("--code", help=f"连接码 {PAIR_PREFIX}...（§3.1）")
     p.add_argument("--lan", help="内网地址 主机[:端口]")
     p.add_argument("--wan", help="外网地址 主机[:端口]")
     p.add_argument("--key", help="终端 key（可带空白/连字符，大小写不限）")
     p.add_argument("--fp", help="服务端证书指纹（SHA-256 小写十六进制 64 位）")
-    p.add_argument("--probe", action="store_true", help="只做 TLS 握手取回证书指纹并打印，不发 key（§1.2）")
     p.add_argument("--mode", choices=["auto", "lan", "wan"], default="auto", help="选地址方式（§2.1），默认 auto")
-    p.add_argument("--device-id", help="本机 device_id（缺省读写脚本同目录 .feiyin-client.json）")
+
+    p.add_argument("--user-id", help="用户 ID（字母开头，1~12 位字母或数字；管理与识别必填，§3.3）")
+    p.add_argument("--pair-code", help="6 位数字配对码（远程终端首次绑定必填，§3.3）")
+    p.add_argument("--device-id", help="本机 device_id（缺省读取/生成并持久化到 .feiyin-client.json 与用户配置目录备份）")
     p.add_argument("--device-name", default=DEFAULT_DEVICE_NAME, help=f"本机名称，默认 {DEFAULT_DEVICE_NAME}")
-    g = p.add_mutually_exclusive_group()
-    g.add_argument("--wav", help="16k 单声道 16 位 WAV 文件")
-    g.add_argument("--pcm", help="裸 16k s16le PCM 文件")
+
+    act = p.add_mutually_exclusive_group()
+    act.add_argument("--probe", action="store_true", help="只做 TLS 握手取回证书指纹并打印，不发 key")
+    act.add_argument("--status", action="store_true", help="查询服务端 GET /v1/status 状态与会话余量（§7.1）")
+    act.add_argument("--reset-voiceprint", action="store_true", help="请求 POST /v1/profile/voiceprint/reset 清空当前用户声纹（§7.2）")
+    act.add_argument("--pair", action="store_true", help="执行 pair-terminal 绑定本机终端与用户（需要 --user-id 与 --pair-code）")
+    act.add_argument("--get-wordbook", action="store_true", help="查询当前 user_id 词库（get-wordbook）")
+    act.add_argument("--update-wordbook", help="覆盖上传全量 user_words（逗号分隔，update-wordbook）")
+    act.add_argument("--wav", help="16k 单声道 16 位 WAV 文件")
+    act.add_argument("--pcm", help="裸 16k s16le PCM 文件")
+
     p.add_argument("--fast", action="store_true", help="不按实时节奏，尽快发完")
-    p.add_argument("--no-itn", action="store_true", help="关闭数字规整（§4.1）")
-    p.add_argument("--no-punct", action="store_true", help="关闭标点（§4.1）")
+    p.add_argument("--no-itn", action="store_true", help="关闭数字规整（§5.3）")
+    p.add_argument("--no-punct", action="store_true", help="关闭标点（§5.3）")
     p.add_argument("--translate", action="store_true", help="终稿附译文（§5.3）")
-    p.add_argument("--vocab", default="", help="热词，逗号分隔（§4.1 vocabulary）")
-    p.add_argument("--json", action="store_true", help="每个事件原样输出一行 JSON")
-    p.add_argument("--timeout", type=float, default=60.0, help="等待服务端事件的超时秒数，默认 60")
+    p.add_argument("--word-times", action=argparse.BooleanOptionalAction, default=True,
+                   help="是否请求精确逐词时间戳（--no-word-times 关闭以加速终稿）")
+    p.add_argument("--vocab", default="", help="额外热词，逗号分隔（§5.3 vocabulary）")
+    p.add_argument("--json", action="store_true", help="事件 / 结果以 JSON 输出到 stdout")
+    p.add_argument("--timeout", type=float, default=65.0, help="等待服务端事件的超时秒数，默认 65")
     return p
 
 
@@ -814,24 +1123,46 @@ def main(argv=None, out=None, err=None):
         return EXIT_NETWORK
 
 
+def _resolve_identity(args):
+    user_id = (args.user_id or "").strip()
+    if not is_valid_user_id(user_id):
+        raise UsageError("需要有效的 --user-id（字母开头，1~12 位大小写字母或数字，§3.3）")
+    device_id = (args.device_id or "").strip() or load_device_id()
+    device_name = (args.device_name or "").strip()
+    if not device_id or not DEVICE_ID_RE.fullmatch(device_id) or not device_name:
+        raise UsageError("device_id（1~32 位非空白 ASCII）与 device_name 不能为空（§3.3）")
+    return user_id, device_id, device_name
+
+
 def _run(args, printer):
     args.vocab_list = [w.strip() for w in args.vocab.split(",") if w.strip()]
     pairing = pairing_from_args(args)
 
-    if not args.probe:
-        if not (args.wav or args.pcm):
-            raise UsageError("需要 --wav 或 --pcm（或用 --probe）")
-        if not pairing.fp:
-            # §1.2：指纹为空时先 --probe 取回、让用户核对；未经确认的指纹不得带 key 连接
-            raise UsageError("没有指纹：请先用 --probe 取回并与服务端设置页核对，再用 --fp 传入（§1.2）")
-        device_id = (args.device_id or "").strip() or load_device_id()
-        device_name = (args.device_name or "").strip()
-        if not device_id or not device_name:
-            raise UsageError("device_id / device_name 不能为空（§1.4）")
-        # 先读音频：格式不对就在连接之前退出，别白占一次连接
+    is_audio = bool(args.wav or args.pcm)
+    is_http = bool(args.status or args.reset_voiceprint)
+    is_ws_rpc = bool(args.pair or args.get_wordbook or args.update_wordbook is not None)
+
+    if not args.probe and not pairing.fp:
+        raise UsageError("没有指纹：请先用 --probe 取回并与服务端核对，再用 --fp 传入（§3.2）")
+
+    if not args.probe and not is_http and not is_ws_rpc and not is_audio:
+        raise UsageError("请指定操作：--wav/--pcm 识别，--pair 绑定，--get-wordbook/--update-wordbook，--status，--reset-voiceprint，或 --probe")
+
+    user_id = device_id = device_name = None
+    if is_audio or is_ws_rpc:
+        user_id, device_id, device_name = _resolve_identity(args)
+        if args.pair or args.pair_code:
+            pcode = (args.pair_code or "").strip()
+            if not is_valid_pair_code(pcode):
+                raise UsageError("--pair 需要有效的 6 位数字 --pair-code（§3.3）")
+        elif args.pair:
+            raise UsageError("--pair 必须提供 6 位数字 --pair-code")
+
+    pcm = None
+    if is_audio:
         pcm = load_wav_pcm(args.wav) if args.wav else load_pcm(args.pcm)
 
-    label, endpoint = pick_endpoint(pairing, args.mode)  # §2.1
+    label, endpoint = pick_endpoint(pairing, args.mode)
     printer.log(f"[连接] {label} {endpoint}")
 
     if args.probe:
@@ -841,14 +1172,77 @@ def _run(args, printer):
             raise FingerprintMismatch(pairing.fp, fp)
         return EXIT_OK
 
-    ws = connect_pinned(endpoint, pairing.key, pairing.fp)  # §2.2 + §2.3
+    if args.status:
+        data = fetch_status(endpoint, pairing.key, pairing.fp, timeout=args.timeout)
+        if printer.as_json:
+            print(json.dumps(data, ensure_ascii=False), file=printer.out, flush=True)
+        else:
+            print(
+                f"服务版本: {data.get('version', '?')} (protocol={data.get('protocol', '?')})\n"
+                f"引擎在线: {data.get('engine_online')} | 模型就绪: {data.get('local_realtime_ready')} | "
+                f"大模型: {data.get('llm_configured')} | 暂停: {data.get('paused')}\n"
+                f"会话容量: max={data.get('max_sessions', '?')}, active={data.get('active_sessions', '?')}, "
+                f"free={data.get('free_sessions', '?')}",
+                file=printer.out,
+                flush=True,
+            )
+        return EXIT_OK
+
+    if args.reset_voiceprint:
+        data = reset_voiceprint(endpoint, pairing.key, pairing.fp, timeout=args.timeout)
+        if printer.as_json:
+            print(json.dumps(data, ensure_ascii=False), file=printer.out, flush=True)
+        else:
+            print(f"声纹已重置：{data}", file=printer.out, flush=True)
+        return EXIT_OK
+
+    ws = connect_pinned(endpoint, pairing.key, pairing.fp)
     ws.timeout = args.timeout
     printer.log("[连接] 已升级为 WebSocket")
     try:
-        return run_recognition(ws, pcm, args, device_id, device_name, printer)
+        if args.pair:
+            msg = build_pair_terminal(uuid.uuid4().hex, user_id, device_id, device_name, args.pair_code.strip())
+            rc, ev = run_ws_rpc(ws, msg, "terminal-paired", printer)
+            if rc == EXIT_OK and not printer.as_json and ev:
+                pl = ev.get("payload", {})
+                print(
+                    f"[绑定成功] terminal_id={pl.get('terminal_id')} user_id={pl.get('user_id')} "
+                    f"device_id={pl.get('device_id')} device_name={pl.get('device_name')}",
+                    file=printer.out,
+                    flush=True,
+                )
+            return rc
+
+        if args.get_wordbook:
+            msg = build_get_wordbook(uuid.uuid4().hex, user_id, device_id, device_name)
+            rc, ev = run_ws_rpc(ws, msg, "wordbook-result", printer)
+            if rc == EXIT_OK and not printer.as_json and ev:
+                pl = ev.get("payload", {})
+                print(
+                    f"[词库] user_id={pl.get('user_id')} 用户词条({len(pl.get('user_words', []))}): {pl.get('user_words')}\n"
+                    f"      系统词条({len(pl.get('system_words', []))}): {pl.get('system_words')}",
+                    file=printer.out,
+                    flush=True,
+                )
+            return rc
+
+        if args.update_wordbook is not None:
+            words = [w.strip() for w in args.update_wordbook.split(",") if w.strip()]
+            msg = build_update_wordbook(uuid.uuid4().hex, user_id, device_id, device_name, words)
+            rc, ev = run_ws_rpc(ws, msg, "wordbook-updated", printer)
+            if rc == EXIT_OK and not printer.as_json and ev:
+                pl = ev.get("payload", {})
+                print(
+                    f"[词库已更新] user_id={pl.get('user_id')} 用户词条({len(pl.get('user_words', []))}): {pl.get('user_words')}",
+                    file=printer.out,
+                    flush=True,
+                )
+            return rc
+
+        return run_recognition(ws, pcm, args, user_id, device_id, device_name, printer)
     except WebSocketClosed as e:
         printer.end_inline()
-        printer.log(f"[错误] 在 task-finished 之前连接被关闭：{e}")
+        printer.log(f"[错误] 连接被提前关闭：{e}")
         return EXIT_PROTOCOL
     finally:
         ws.close()

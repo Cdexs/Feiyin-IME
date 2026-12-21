@@ -7,6 +7,7 @@
 pub mod pairing;
 pub mod remote;
 pub mod tls_pin;
+pub mod ws_rpc;
 
 use std::path::PathBuf;
 
