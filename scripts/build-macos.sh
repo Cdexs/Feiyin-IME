@@ -1,33 +1,32 @@
 #!/bin/bash
-# macOS 一键构建 + .app 打包（MACOS-P4-BUNDLE-001/002）
+# macOS 一键构建 + .app 打包 + 可选 .dmg 镜像（MACOS-P4-BUNDLE-001/002 + T3.6）
 #
-#   bash scripts/build-macos.sh                 # 完整 release 构建 + .app 打包 + 自签名证书签名
-#   bash scripts/build-macos.sh --no-app        # 只构建不打包（老行为）
+#   bash scripts/build-macos.sh                 # 完整 release 构建 + .app 打包 + 签名
+#   bash scripts/build-macos.sh --dmg           # 额外生成拖拽安装 .dmg 镜像
+#   bash scripts/build-macos.sh --no-app        # 只构建二进制，不打 .app 包
 #
-# FLASH-P3-A（DEC-114）：输入法不再带本地模型 ⇒ 不再打包 sherpa-onnx / onnxruntime / CTranslate2 动态库、
-# 不再注入 @loader_path rpath、不再带 models（原 --copy-models 选项删除）。
-#
-# 产物：dist/飞音智能语音输入.app/
-# 签名：自签名证书（默认证书名 "Feiyin Dev"，可用 CODESIGN_IDENTITY 覆盖），本地调试用，不做公证。
-#   ⚠️ 禁止 ad-hoc 签名：ad-hoc 每次重签 cdhash 都变，macOS 会把重建产物当成另一个 App，
-#      导致辅助功能/麦克风授权每次构建后都失效，需反复重新授权。自签名证书提供稳定签名身份，
-#      TCC 按 designated requirement 记住授权，重建重签后授权依然有效。
-#   证书不存在时脚本会明确报错退出并给出创建指引，不会静默退化为 ad-hoc。
+# 签名说明：
+#   - 本地调试默认证书名 "Feiyin Dev"（可用 CODESIGN_IDENTITY 覆盖；禁止静默退化为 ad-hoc，以免 TCC 权限失效）。
+#   - 若 CODESIGN_IDENTITY 为 "Developer ID Application: ..."（或设 CODESIGN_RUNTIME=1），自动附加
+#     --options runtime --timestamp 与 scripts/entitlements-macos.plist；若另设公证凭据
+#     （MACOS_NOTARY_APPLE_ID / MACOS_NOTARY_PASSWORD / MACOS_NOTARY_TEAM_ID），自动执行 notarytool + stapler。
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# ---- 签名身份（BUNDLE-002：自签名证书，禁止 ad-hoc）----
-# 默认 "Feiyin Dev"；可环境变量覆盖：CODESIGN_IDENTITY=<证书名> bash scripts/build-macos.sh
+# ---- 签名身份（BUNDLE-002：自签名证书 / Developer ID，禁止 ad-hoc）----
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-Feiyin Dev}"
+CODESIGN_RUNTIME="${CODESIGN_RUNTIME:-0}"
 
 # ---- 参数解析 ----
 PACK_APP=1
+PACK_DMG=0
 for arg in "$@"; do
   case "$arg" in
     --no-app) PACK_APP=0 ;;
-    *) echo "未知参数: $arg（支持 --no-app）" >&2; exit 1 ;;
+    --dmg) PACK_DMG=1 ;;
+    *) echo "未知参数: $arg（支持 --no-app / --dmg）" >&2; exit 1 ;;
   esac
 done
 
@@ -57,13 +56,10 @@ ls -lh target/release/crash-reporter
 ls -lh target/release/feiyin-ime-ui
 ls -lh ui/dist/
 
-# ---- Step 4: .app 打包 + 签名 ----
+# ---- Step 4: .app 打包 + 签名 (+ 可选 .dmg & 公证) ----
 if [ "$PACK_APP" = "1" ]; then
   echo "[4/4] Packaging .app bundle..."
 
-  # 证书存在性检查（BUNDLE-002）：自签名证书必须存在，禁止静默退化为 ad-hoc。
-  # 注意：不用 -v 过滤——GUI 创建的自签名证书默认 CSSMERR_TP_NOT_TRUSTED，
-  # -v 只显示受信任 identity，会把已存在的证书误判为"不存在"。
   if ! security find-identity -p codesigning | grep -q "$CODESIGN_IDENTITY"; then
     cat >&2 <<'HINT'
 [错误] 未找到代码签名证书，且本脚本禁止使用 ad-hoc 签名。
@@ -84,11 +80,11 @@ HINT
   APP_DIR="dist/飞音智能语音输入.app"
   MACOS_DIR="$APP_DIR/Contents/MacOS"
   RES_DIR="$APP_DIR/Contents/Resources"
+  ARCH="$(uname -m)"
 
   rm -rf "$APP_DIR"
   mkdir -p "$MACOS_DIR" "$RES_DIR"
 
-  # 版本号取自 Cargo.toml（单一事实来源），Info.plist 里同步
   VERSION="$(grep '^version' Cargo.toml | head -1 | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')"
   if [ -z "$VERSION" ]; then
     echo "  [错误] 无法从 Cargo.toml 提取版本号" >&2
@@ -96,39 +92,80 @@ HINT
   fi
   echo "  bundle version = $VERSION"
 
-  # 三个可执行文件（spawn_settings_process 从 exe_dir 找 feiyin-ime-ui，
-  # crash reporter 用 with_file_name("crash-reporter")，均须与主程序同目录）
   cp target/release/feiyin-ime "$MACOS_DIR/feiyin-ime"
   cp target/release/feiyin-ime-ui "$MACOS_DIR/feiyin-ime-ui"
   cp target/release/crash-reporter "$MACOS_DIR/crash-reporter"
   chmod +x "$MACOS_DIR/feiyin-ime" "$MACOS_DIR/feiyin-ime-ui" "$MACOS_DIR/crash-reporter"
 
-  # 运行时从 exe_dir 加载的数据文件（只读规则文件）。
-  # 注意：必须放 Contents/Resources/（标准布局），并在 MacOS/ 内做相对 symlink——
-  # 若直接放 MacOS/ 下，codesign 会把 .toml 当嵌套代码组件，外层签名报
-  # "code object is not signed at all"；相对 symlink 目标在 bundle 内，strict 验证也能过。
   for f in itn-rules.toml scene-rules.toml homophone-rules.toml wordbook-rules.toml; do
     cp "$f" "$RES_DIR/$f"
     ln -s "../Resources/$f" "$MACOS_DIR/$f"
   done
 
-  # 图标
   cp src-tauri/icons/icon.icns "$RES_DIR/icon.icns"
 
-  # Info.plist（版本号同步 Cargo.toml：先在副本上改，避免污染 scripts/Info.plist 模板）
   cp scripts/Info.plist "$APP_DIR/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $VERSION" "$APP_DIR/Contents/Info.plist"
 
-  # 签名（BUNDLE-002）：由内向外签名（辅助二进制 -> 主应用包），去掉已废弃的 --deep。FLASH-P3-A：已无嵌套 dylib。
-  echo "  codesign app bundle..."
-  codesign --force --timestamp=none --sign "$CODESIGN_IDENTITY" "$MACOS_DIR/crash-reporter"
-  codesign --force --timestamp=none --sign "$CODESIGN_IDENTITY" "$MACOS_DIR/feiyin-ime-ui"
-  codesign --force --timestamp=none --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+  # Developer ID 正式签名启用 Hardened Runtime + 安全时间戳；本地自签名保持无时间戳
+  CODESIGN_ARGS=(--force --sign "$CODESIGN_IDENTITY")
+  USE_RUNTIME=0
+  if [ "$CODESIGN_RUNTIME" = "1" ] || echo "$CODESIGN_IDENTITY" | grep -q "Developer ID Application"; then
+    USE_RUNTIME=1
+    CODESIGN_ARGS+=(--options runtime --timestamp --entitlements "$REPO_ROOT/scripts/entitlements-macos.plist")
+  else
+    CODESIGN_ARGS+=(--timestamp=none)
+  fi
 
-  # 验证签名：bundle 内已无指向仓库的 models symlink（FLASH-P3-A），严格验证。
+  echo "  codesign app bundle (hardened_runtime=$USE_RUNTIME)..."
+  codesign "${CODESIGN_ARGS[@]}" "$MACOS_DIR/crash-reporter"
+  codesign "${CODESIGN_ARGS[@]}" "$MACOS_DIR/feiyin-ime-ui"
+  codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
+
   codesign --verify --deep --strict "$APP_DIR" \
     && echo "  codesign strict verify OK" || { echo "  [错误] 签名验证失败" >&2; exit 1; }
-  codesign -dv --verbose=4 "$APP_DIR" 2>&1 | grep -E "Signature|Identifier|Authority" || true
+  codesign -dv --verbose=4 "$APP_DIR" 2>&1 | grep -E "Signature|Identifier|Authority|Runtime" || true
+
+  if [ "$USE_RUNTIME" = "1" ] \
+    && [ -n "${MACOS_NOTARY_APPLE_ID:-}" ] \
+    && [ -n "${MACOS_NOTARY_PASSWORD:-}" ] \
+    && [ -n "${MACOS_NOTARY_TEAM_ID:-}" ]; then
+    NOTARY_ZIP="dist/feiyin-notary-tmp.zip"
+    ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$NOTARY_ZIP"
+    xcrun notarytool submit "$NOTARY_ZIP" \
+      --apple-id "$MACOS_NOTARY_APPLE_ID" \
+      --password "$MACOS_NOTARY_PASSWORD" \
+      --team-id "$MACOS_NOTARY_TEAM_ID" \
+      --wait
+    rm -f "$NOTARY_ZIP"
+    xcrun stapler staple "$APP_DIR"
+    echo "  notarized & stapled .app OK"
+  fi
+
+  if [ "$PACK_DMG" = "1" ]; then
+    DMG_PATH="dist/FeiyinIME-macos-${ARCH}-${VERSION}.dmg"
+    DMG_STAGE="dist/dmg-stage"
+    rm -rf "$DMG_STAGE" "$DMG_PATH"
+    mkdir -p "$DMG_STAGE"
+    cp -R "$APP_DIR" "$DMG_STAGE/"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    hdiutil create -volname "飞音智能语音输入" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+    rm -rf "$DMG_STAGE"
+    if [ "$USE_RUNTIME" = "1" ]; then
+      codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
+      if [ -n "${MACOS_NOTARY_APPLE_ID:-}" ] \
+        && [ -n "${MACOS_NOTARY_PASSWORD:-}" ] \
+        && [ -n "${MACOS_NOTARY_TEAM_ID:-}" ]; then
+        xcrun notarytool submit "$DMG_PATH" \
+          --apple-id "$MACOS_NOTARY_APPLE_ID" \
+          --password "$MACOS_NOTARY_PASSWORD" \
+          --team-id "$MACOS_NOTARY_TEAM_ID" \
+          --wait
+        xcrun stapler staple "$DMG_PATH"
+      fi
+    fi
+    echo "  ✅ DMG 产物: $DMG_PATH"
+  fi
 
   echo "  ✅ 产物: $APP_DIR"
 fi

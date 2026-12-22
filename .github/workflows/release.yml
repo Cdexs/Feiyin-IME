@@ -266,11 +266,14 @@ jobs:
             cp src-tauri/target/release/feiyin-ime-ui target/release/feiyin-ime-ui
           fi
 
-      - name: Package macOS .app bundle
+      - name: Package macOS .app bundle & DMG
         env:
           MACOS_CODESIGN_P12: ${{ secrets.MACOS_CODESIGN_P12 }}
           MACOS_CODESIGN_PASSWORD: ${{ secrets.MACOS_CODESIGN_PASSWORD }}
           MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
           VERSION="${{ needs.prepare.outputs.version }}"
@@ -297,6 +300,7 @@ jobs:
           cp scripts/Info.plist "$APP_DIR/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $VERSION" "$APP_DIR/Contents/Info.plist"
 
+          USE_DEVELOPER_ID=0
           if [ -n "${MACOS_CODESIGN_P12:-}" ] && [ -n "${MACOS_CODESIGN_IDENTITY:-}" ]; then
             KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
             KEYCHAIN_PASS="ci-temp-keychain"
@@ -307,9 +311,15 @@ jobs:
             security import "$RUNNER_TEMP/cert.p12" -P "${MACOS_CODESIGN_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
             security list-keychain -d user -s "$KEYCHAIN_PATH"
             security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$MACOS_DIR/crash-reporter"
-            codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$MACOS_DIR/feiyin-ime-ui"
-            codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$APP_DIR"
+            if echo "$MACOS_CODESIGN_IDENTITY" | grep -q "Developer ID Application"; then
+              USE_DEVELOPER_ID=1
+              SIGN_ARGS=(--force --options runtime --timestamp --entitlements scripts/entitlements-macos.plist --sign "$MACOS_CODESIGN_IDENTITY")
+            else
+              SIGN_ARGS=(--force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY")
+            fi
+            codesign "${SIGN_ARGS[@]}" "$MACOS_DIR/crash-reporter"
+            codesign "${SIGN_ARGS[@]}" "$MACOS_DIR/feiyin-ime-ui"
+            codesign "${SIGN_ARGS[@]}" "$APP_DIR"
           else
             codesign --force --sign - "$MACOS_DIR/crash-reporter"
             codesign --force --sign - "$MACOS_DIR/feiyin-ime-ui"
@@ -318,8 +328,45 @@ jobs:
 
           codesign --verify --deep --strict "$APP_DIR"
           ZIP_NAME="FeiyinIME-macos-${ARCH}-${VERSION}.zip"
+          DMG_NAME="FeiyinIME-macos-${ARCH}-${VERSION}.dmg"
           ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "dist/release-assets/${ZIP_NAME}"
-          (cd dist/release-assets && shasum -a 256 "${ZIP_NAME}" > SHA256SUMS-macos.txt)
+
+          if [ "$USE_DEVELOPER_ID" = "1" ] \
+            && [ -n "${MACOS_NOTARY_APPLE_ID:-}" ] \
+            && [ -n "${MACOS_NOTARY_PASSWORD:-}" ] \
+            && [ -n "${MACOS_NOTARY_TEAM_ID:-}" ]; then
+            xcrun notarytool submit "dist/release-assets/${ZIP_NAME}" \
+              --apple-id "$MACOS_NOTARY_APPLE_ID" \
+              --password "$MACOS_NOTARY_PASSWORD" \
+              --team-id "$MACOS_NOTARY_TEAM_ID" \
+              --wait
+            xcrun stapler staple "$APP_DIR"
+            rm -f "dist/release-assets/${ZIP_NAME}"
+            ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "dist/release-assets/${ZIP_NAME}"
+          else
+            echo "Notarization skipped (MACOS_NOTARY_* / Developer ID not configured)"
+          fi
+
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_DIR" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "飞音智能语音输入" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/release-assets/${DMG_NAME}"
+          if [ "$USE_DEVELOPER_ID" = "1" ]; then
+            codesign --force --timestamp --sign "$MACOS_CODESIGN_IDENTITY" "dist/release-assets/${DMG_NAME}"
+            if [ -n "${MACOS_NOTARY_APPLE_ID:-}" ] \
+              && [ -n "${MACOS_NOTARY_PASSWORD:-}" ] \
+              && [ -n "${MACOS_NOTARY_TEAM_ID:-}" ]; then
+              xcrun notarytool submit "dist/release-assets/${DMG_NAME}" \
+                --apple-id "$MACOS_NOTARY_APPLE_ID" \
+                --password "$MACOS_NOTARY_PASSWORD" \
+                --team-id "$MACOS_NOTARY_TEAM_ID" \
+                --wait
+              xcrun stapler staple "dist/release-assets/${DMG_NAME}"
+            fi
+          fi
+          (cd dist/release-assets && shasum -a 256 "${ZIP_NAME}" "${DMG_NAME}" > SHA256SUMS-macos.txt)
 
       - name: Upload macOS release assets
         uses: actions/upload-artifact@v4

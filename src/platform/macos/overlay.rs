@@ -295,9 +295,10 @@ fn trigger_cancel_signals() {
     }
 }
 
-/// 任意线程可调：请求浮层显示/隐藏。主线程 15ms timer 调 `poll_pending_overlay` 应用。
+/// 任意线程可调：请求浮层显示/隐藏。主线程立刻唤醒并应用（15ms timer 兜底）。
 pub fn request_overlay(req: OverlayRequest) {
     *PENDING_REQUEST.lock().unwrap() = Some(req);
+    super::event_loop::wake_controller_loop();
 }
 
 /// 主线程消费待处理请求（由 event_loop 的 15ms CFRunLoopTimer 调用）。

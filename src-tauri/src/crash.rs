@@ -87,8 +87,101 @@ fn capture_backtrace_lines() -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+fn macos_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+    use std::ffi::{c_char, c_void};
+
+    let mut len: usize = 0;
+    if unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const c_char,
+            std::ptr::null_mut::<c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || len == 0
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const c_char,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_plist_string_value(plist_xml: &str, key: &str) -> Option<String> {
+    let marker = format!("<key>{}</key>", key);
+    let idx = plist_xml.find(&marker)?;
+    let rest = &plist_xml[idx + marker.len()..];
+    let start_tag = rest.find("<string>")?;
+    let after_start = &rest[start_tag + "<string>".len()..];
+    let end_tag = after_start.find("</string>")?;
+    let value = after_start[..end_tag].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_version(product: Option<&str>, build: Option<&str>) -> String {
+    match (
+        product.map(str::trim).filter(|s| !s.is_empty()),
+        build.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(p), Some(b)) => format!("macOS {} (Build {})", p, b),
+        (Some(p), None) => format!("macOS {}", p),
+        (None, Some(b)) => format!("macOS (Build {})", b),
+        (None, None) => "macOS (unknown)".to_string(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_os_version() -> String {
+    let mut prod = macos_sysctl_string(c"kern.osproductversion");
+    let mut build = macos_sysctl_string(c"kern.osversion");
+    if prod.is_none() || build.is_none() {
+        if let Ok(plist) =
+            std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+        {
+            if prod.is_none() {
+                prod = extract_plist_string_value(&plist, "ProductVersion");
+            }
+            if build.is_none() {
+                build = extract_plist_string_value(&plist, "ProductBuildVersion");
+            }
+        }
+    }
+    format_macos_version(prod.as_deref(), build.as_deref())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_os_version() -> String {
+    std::env::var("OS").unwrap_or_else(|_| std::env::consts::OS.to_string())
+}
+
 fn collect_system_info() -> SystemInfo {
-    let os_version = std::env::var("OS").unwrap_or_else(|_| std::env::consts::OS.to_string());
+    let os_version = detect_os_version();
     let language = std::env::var("LANG")
         .or_else(|_| std::env::var("SystemLanguage"))
         .unwrap_or_else(|_| "zh-CN".to_string());
@@ -166,4 +259,20 @@ fn find_project_root(exe_dir: &Path) -> Option<&Path> {
         .and_then(Path::parent)
         .and_then(Path::parent)
         .filter(|path| path.join("src-tauri").exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tauri_crash_macos_version_parsing_works() {
+        let sample = "<dict><key>ProductVersion</key><string>15.4</string><key>ProductBuildVersion</key><string>24E246</string></dict>";
+        let p = extract_plist_string_value(sample, "ProductVersion");
+        let b = extract_plist_string_value(sample, "ProductBuildVersion");
+        assert_eq!(
+            format_macos_version(p.as_deref(), b.as_deref()),
+            "macOS 15.4 (Build 24E246)"
+        );
+    }
 }

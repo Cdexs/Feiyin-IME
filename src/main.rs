@@ -541,12 +541,31 @@ fn draw_text(
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn sync_macos_auto_start(enabled: bool) {
+    if enabled {
+        if let Err(e) = platform::enable() {
+            log::warn!("macOS LaunchAgent enable failed: {}", e);
+        }
+    } else if platform::is_enabled() {
+        if let Err(e) = platform::disable() {
+            log::warn!("macOS LaunchAgent disable failed: {}", e);
+        }
+    }
+}
+
 fn reload_runtime_config(shared_config: &Arc<RwLock<AppConfig>>) {
     match AppConfig::load() {
-        Ok(new_config) => match shared_config.write() {
-            Ok(mut current) => *current = new_config,
-            Err(poisoned) => *poisoned.into_inner() = new_config,
-        },
+        Ok(new_config) => {
+            #[cfg(target_os = "macos")]
+            let auto_start = new_config.auto_start;
+            match shared_config.write() {
+                Ok(mut current) => *current = new_config,
+                Err(poisoned) => *poisoned.into_inner() = new_config,
+            }
+            #[cfg(target_os = "macos")]
+            sync_macos_auto_start(auto_start);
+        }
         Err(err) => log::warn!("Failed to reload config: {}", err),
     }
 }
@@ -8623,9 +8642,13 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
         }
     };
 
-    // FLASH-P3-C：同 Windows —— 连接不可用 ⇒ 启动即拉起设置界面并打开首次连接向导。
-    // macOS 托盘「设置」本就不跟踪子进程（见下方 OpenSettings），这里同样只记日志；配置变更由 config watcher 生效。
-    if let Some(child) = spawn_connection_wizard_if_needed(&runtime_config) {
+    // T3.1: 启动时同步 macOS LaunchAgents 开机自启配置
+    sync_macos_auto_start(clone_runtime_config(&runtime_config).auto_start);
+
+    // T3.3: 记录首次连接向导 / 设置子进程句柄，防止重复拉起并在退出时清理
+    let initial_settings_child: Option<Child> =
+        spawn_connection_wizard_if_needed(&runtime_config);
+    if let Some(ref child) = initial_settings_child {
         log::info!("macOS connection wizard spawned, pid={}", child.id());
     }
 
@@ -8634,7 +8657,7 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
         let _ = version_check::check_and_cache();
     });
 
-    // 逻辑线程：处理 hotkey 事件 + 消费 overlay UI 交互与 pipeline_event_rx。
+    // 逻辑线程：即时 select! 消费 hotkey / pipeline / overlay UI / tray 事件（消除 50ms 轮询延迟）。
     let logic_runtime_config = Arc::clone(&runtime_config);
     let logic_worker_tx = worker_tx.clone();
     let logic_stop_recording = Arc::clone(&stop_recording_signal);
@@ -8646,6 +8669,7 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
     let logic_tray_cmd_rx = tray_cmd_rx.clone();
     let logic_overlay_ui_rx = overlay_ui_rx.clone();
     let logic_handle = thread::spawn(move || {
+        let mut settings_child = initial_settings_child;
         loop {
             crossbeam_channel::select! {
                 recv(logic_hotkey_rx) -> event => {
@@ -8662,6 +8686,23 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
                         ),
                         Err(crossbeam_channel::RecvError) => {
                             log::info!("macOS logic thread: hotkey_rx disconnected, exiting");
+                            break;
+                        }
+                    }
+                }
+                recv(pipeline_event_rx) -> event => {
+                    match event {
+                        Ok(ev) => {
+                            let logic_ui_language =
+                                clone_runtime_config(&logic_runtime_config).ui_language;
+                            handle_pipeline_event(
+                                &ev,
+                                logic_ui_language,
+                                &logic_last_streaming_text,
+                            );
+                        }
+                        Err(crossbeam_channel::RecvError) => {
+                            log::info!("macOS logic thread: pipeline_event_rx disconnected, exiting");
                             break;
                         }
                     }
@@ -8685,20 +8726,34 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
                     match cmd {
                         Ok(platform::TrayCommand::OpenSettings) => {
                             log::info!("macOS tray: open settings requested");
-                            match spawn_settings_process() {
-                                Ok(child) => {
-                                    log::info!(
-                                        "macOS settings process spawned, pid={}",
-                                        child.id()
-                                    );
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to spawn settings process: {}", e);
+                            maybe_refresh_settings_child(&mut settings_child, &logic_runtime_config);
+                            if let Some(ref child) = settings_child {
+                                log::info!(
+                                    "macOS settings process already running (pid={}), bringing to front",
+                                    child.id()
+                                );
+                                bring_pid_to_front_macos(child.id());
+                            } else {
+                                match spawn_settings_process() {
+                                    Ok(child) => {
+                                        log::info!(
+                                            "macOS settings process spawned, pid={}",
+                                            child.id()
+                                        );
+                                        settings_child = Some(child);
+                                    }
+                                    Err(e) => {
+                                        log::error!("Failed to spawn settings process: {}", e);
+                                    }
                                 }
                             }
                         }
                         Ok(platform::TrayCommand::Exit) => {
                             log::info!("macOS tray: exit requested, requesting controller stop");
+                            if let Some(mut child) = settings_child.take() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
                             platform::request_stop();
                             break;
                         }
@@ -8708,8 +8763,9 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
                         }
                     }
                 }
-                default(std::time::Duration::from_millis(50)) => {}
+                default(std::time::Duration::from_millis(200)) => {}
             }
+            maybe_refresh_settings_child(&mut settings_child, &logic_runtime_config);
             let logic_cfg = clone_runtime_config(&logic_runtime_config);
             let logic_ui_language = logic_cfg.ui_language;
             while let Ok(event) = pipeline_event_rx.try_recv() {
@@ -8724,6 +8780,10 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
                     show_shortcut_info_macos(message, is_error);
                 }
             }
+        }
+        if let Some(mut child) = settings_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
         log::info!("macOS logic thread exiting");
     });
@@ -8740,7 +8800,7 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
     let _ = worker_tx.send(WorkerCommand::Shutdown);
     drop(worker_tx);
     let _ = worker_join.join();
-    // 逻辑线程在 worker_tx drop 后会因 send 失败或 rx disconnected 退出
+    // 逻辑线程在 worker_tx drop / pipeline_event_rx disconnected 后退出并清理 settings_child
     let _ = logic_handle.join();
     // TRAY-FIX-001: 显式销毁 tray（thread_local 取走并 drop，移除状态栏图标）。
     // 与 shutdown_overlay 同构：thread_local 进程退出时会 drop，显式调用保证退出链清晰。
@@ -8757,6 +8817,26 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
     }
 
     result
+}
+
+#[cfg(target_os = "macos")]
+fn bring_pid_to_front_macos(pid: u32) {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{msg_send, msg_send_id};
+
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let Some(cls) = AnyClass::get("NSRunningApplication") else {
+            return;
+        };
+        let app: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send_id![cls, runningApplicationWithProcessIdentifier: pid as i32];
+        if let Some(app) = app {
+            let _: bool = msg_send![&app, activateWithOptions: 2_usize];
+        }
+    }
 }
 
 /// MACOS-P4-NEUTRAL-002: macOS 侧 hotkey 事件处理。
@@ -8784,6 +8864,20 @@ fn handle_hotkey_event(
                 STREAMING_STOPPED.store(true, Ordering::Release);
                 platform::set_recording_active(false);
             } else {
+                if crate::audio::is_mic_muted() {
+                    let ui_language = clone_runtime_config(runtime_config).ui_language;
+                    let msg = i18n::get(ui_language).error_mic_muted.to_string();
+                    OVERLAY_EDITING.store(false, Ordering::Release);
+                    SESSION_BUSY.store(false, Ordering::Release);
+                    STREAMING_STOPPED.store(true, Ordering::Release);
+                    platform::set_recording_active(false);
+                    platform::notify_translate_poll_stop();
+                    platform::request_overlay(platform::OverlayRequest::ShowError {
+                        message: msg,
+                        auto_close_ms: 2000,
+                    });
+                    return;
+                }
                 // 开始录音
                 cancel_signal.store(false, Ordering::Release);
                 stop_recording_signal.store(false, Ordering::Release);

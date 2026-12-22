@@ -11,6 +11,7 @@
 //! - auto-launch
 
 pub mod accessibility;
+mod autolaunch;
 pub mod event_loop;
 mod hotkey;
 mod injection;
@@ -18,13 +19,13 @@ mod overlay;
 mod scene;
 mod tray;
 
-use anyhow::{anyhow, Result};
 use std::sync::{Arc, RwLock};
 
 use crate::config::AppConfig;
 
 use super::WindowId;
 
+pub use autolaunch::{disable, enable, is_enabled};
 pub use hotkey::{
     notify_translate_poll_stop, set_recording_active, HotkeyEvent, HotkeyListener,
 };
@@ -41,19 +42,6 @@ pub use overlay::{
     init_overlay_events, init_overlay_levels, is_overlay_editing_active, request_overlay,
     shutdown_overlay, MacOverlayUiEvent, OverlayRequest,
 };
-
-/// macOS auto-launch stubs (Phase 3)
-pub fn enable() -> Result<()> {
-    Err(anyhow!("macOS auto-launch not implemented (Phase 3)"))
-}
-
-pub fn disable() -> Result<()> {
-    Err(anyhow!("macOS auto-launch not implemented (Phase 3)"))
-}
-
-pub fn is_enabled() -> bool {
-    false
-}
 
 /// macOS Event Loop
 ///

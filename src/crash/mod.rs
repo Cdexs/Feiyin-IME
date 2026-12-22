@@ -73,14 +73,8 @@ fn get_system_info() -> SystemInfo {
     // 获取 OS 版本信息
     let os_version = get_windows_version();
 
-    // 获取架构
-    let arch = if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else if cfg!(target_arch = "x86") {
-        "x86"
-    } else {
-        "unknown"
-    };
+    // 获取架构（含 x86_64 / aarch64）
+    let arch = std::env::consts::ARCH;
 
     // 获取系统语言
     let language = std::env::var("LANG").unwrap_or_else(|_| {
@@ -170,11 +164,108 @@ fn get_windows_version() -> String {
     }
 }
 
-/// 非 Windows 平台的版本信息占位（MACOS-COMPAT-001-CORE）。
-///
-/// 调用点 `get_system_info()` 不变（Windows 零影响）。
-/// macOS 真实版本检测由 macOS 侧团队后续实现（DEC-033 分工边界）。
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    let mut len: usize = 0;
+    if unsafe { sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null(), 0) }
+        != 0
+        || len == 0
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_plist_string_value(plist_xml: &str, key: &str) -> Option<String> {
+    let marker = format!("<key>{}</key>", key);
+    let idx = plist_xml.find(&marker)?;
+    let rest = &plist_xml[idx + marker.len()..];
+    let start_tag = rest.find("<string>")?;
+    let after_start = &rest[start_tag + "<string>".len()..];
+    let end_tag = after_start.find("</string>")?;
+    let value = after_start[..end_tag].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_system_version_plist(content: &str) -> (Option<String>, Option<String>) {
+    (
+        extract_plist_string_value(content, "ProductVersion"),
+        extract_plist_string_value(content, "ProductBuildVersion"),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_version(product: Option<&str>, build: Option<&str>) -> String {
+    match (
+        product.map(str::trim).filter(|s| !s.is_empty()),
+        build.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(p), Some(b)) => format!("macOS {} (Build {})", p, b),
+        (Some(p), None) => format!("macOS {}", p),
+        (None, Some(b)) => format!("macOS (Build {})", b),
+        (None, None) => "macOS (unknown)".to_string(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn get_windows_version() -> String {
+    let mut prod = sysctl_string(c"kern.osproductversion");
+    let mut build = sysctl_string(c"kern.osversion");
+    if prod.is_none() || build.is_none() {
+        if let Ok(plist) =
+            std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+        {
+            let (p, b) = parse_macos_system_version_plist(&plist);
+            if prod.is_none() {
+                prod = p;
+            }
+            if build.is_none() {
+                build = b;
+            }
+        }
+    }
+    format_macos_version(prod.as_deref(), build.as_deref())
+}
+
+/// 其他非 Windows / 非 macOS 平台占位。
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn get_windows_version() -> String {
     format!(
         "{} (version detection not implemented)",
@@ -203,4 +294,33 @@ pub fn spawn_reporter_process() -> std::io::Result<()> {
     std::process::Command::new(reporter_path)
         .spawn()
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_plist_version_parsing_and_formatting() {
+        let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>ProductBuildVersion</key>
+    <string>24D70</string>
+    <key>ProductName</key>
+    <string>macOS</string>
+    <key>ProductVersion</key>
+    <string>15.3.1</string>
+</dict>
+</plist>"#;
+        let (p, b) = parse_macos_system_version_plist(sample);
+        assert_eq!(p.as_deref(), Some("15.3.1"));
+        assert_eq!(b.as_deref(), Some("24D70"));
+        assert_eq!(
+            format_macos_version(p.as_deref(), b.as_deref()),
+            "macOS 15.3.1 (Build 24D70)"
+        );
+        assert_eq!(format_macos_version(Some("14.6"), None), "macOS 14.6");
+        assert_eq!(format_macos_version(None, None), "macOS (unknown)");
+    }
 }

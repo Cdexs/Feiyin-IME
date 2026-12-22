@@ -174,12 +174,97 @@ fn is_main_process_running() -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn single_instance_lock_path() -> std::path::PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("feiyin-ime")
+        .join("instance.lock")
+}
+
+#[cfg(target_os = "macos")]
+fn is_instance_lock_held(lock_path: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    else {
+        return false;
+    };
+    let fd = file.as_raw_fd();
+    let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if ret == 0 {
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        false
+    } else {
+        let err = std::io::Error::last_os_error().raw_os_error();
+        err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn proc_table_has_main_binary() -> bool {
+    extern "C" {
+        fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: libc::c_int) -> libc::c_int;
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut std::ffi::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+
+    let self_pid = unsafe { libc::getpid() };
+    let count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return false;
+    }
+    let mut pids = vec![0i32; (count as usize).saturating_add(64)];
+    let bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    let actual_bytes = unsafe { proc_listallpids(pids.as_mut_ptr() as *mut std::ffi::c_void, bytes) };
+    if actual_bytes <= 0 {
+        return false;
+    }
+    let actual_count = (actual_bytes as usize) / std::mem::size_of::<i32>();
+    let mut path_buf = [0u8; 4096];
+    for &pid in pids.iter().take(actual_count) {
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        let n = unsafe {
+            proc_pidpath(
+                pid,
+                path_buf.as_mut_ptr() as *mut std::ffi::c_void,
+                path_buf.len() as u32,
+            )
+        };
+        if n <= 0 {
+            continue;
+        }
+        if let Ok(path) = std::str::from_utf8(&path_buf[..n as usize]) {
+            if path.rsplit('/').next() == Some("feiyin-ime") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn is_main_process_running() -> bool {
+    is_instance_lock_held(&single_instance_lock_path()) || proc_table_has_main_binary()
+}
+
 fn main() {
     // BUG-QWEN3-CRYPTO-001: 进程级 rustls ring provider 安装（任何 TLS 使用之前）
     // 重复安装返回 Err 属正常（幂等容忍），不得 unwrap
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     if !is_main_process_running() {
         std::process::exit(1);
     }

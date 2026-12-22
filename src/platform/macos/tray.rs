@@ -143,6 +143,7 @@ pub fn shutdown_tray() {
 pub fn request_tray_state(state: TrayState, ui_language: UiLanguage) {
     if let Some((tx, _)) = TRAY_STATE_CHANNEL.get() {
         let _ = tx.send(TrayStateUpdate { state, ui_language });
+        super::event_loop::wake_controller_loop();
     }
 }
 

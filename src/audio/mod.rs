@@ -2290,8 +2290,97 @@ pub fn is_mic_muted() -> bool {
             .map(|b: BOOL| b.as_bool())
             .unwrap_or(false)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
+        macos_coreaudio_is_mic_muted()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_coreaudio_is_mic_muted() -> bool {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        m_selector: u32,
+        m_scope: u32,
+        m_element: u32,
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_OBJECT_UNKNOWN: u32 = 0;
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 = u32::from_be_bytes(*b"dIn ");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    const K_AUDIO_DEVICE_PROPERTY_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
+    const K_AUDIO_DEVICE_PROPERTY_MUTE: u32 = u32::from_be_bytes(*b"mute");
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectHasProperty(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+        ) -> u8;
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+    }
+
+    unsafe {
+        let default_addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut device_id: u32 = K_AUDIO_OBJECT_UNKNOWN;
+        let mut size = size_of::<u32>() as u32;
+        if AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &default_addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut device_id as *mut u32 as *mut c_void,
+        ) != 0
+            || device_id == K_AUDIO_OBJECT_UNKNOWN
+        {
+            return false;
+        }
+
+        // 先查输入总通道（element 0），不支持时退查左声道（element 1）。
+        for element in [0u32, 1u32] {
+            let mute_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+                m_scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_INPUT,
+                m_element: element,
+            };
+            if AudioObjectHasProperty(device_id, &mute_addr) == 0 {
+                continue;
+            }
+            let mut muted: u32 = 0;
+            let mut msize = size_of::<u32>() as u32;
+            if AudioObjectGetPropertyData(
+                device_id,
+                &mute_addr,
+                0,
+                std::ptr::null(),
+                &mut msize,
+                &mut muted as *mut u32 as *mut c_void,
+            ) == 0
+            {
+                return muted != 0;
+            }
+        }
         false
     }
 }
@@ -3674,11 +3763,20 @@ mod tests {
 
     #[test]
     fn is_mic_muted_returns_false_on_non_windows() {
-        // MIC-MUTE-DETECT-001: on non-Windows platforms the function must
-        // always return false; on Windows we only verify it does not panic.
+        // MIC-MUTE-DETECT-001: on Windows and macOS query OS mute state safely without panic;
+        // on unsupported platforms return false.
         let result = is_mic_muted();
-        #[cfg(not(target_os = "windows"))]
-        assert!(!result, "non-Windows should always return false");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert!(!result, "unsupported platforms should always return false");
+        let _ = result;
+    }
+
+    #[test]
+    fn macos_coreaudio_fourcc_constants_match_apple_sdk() {
+        assert_eq!(u32::from_be_bytes(*b"dIn "), 0x6449_6E20);
+        assert_eq!(u32::from_be_bytes(*b"glob"), 0x676C_6F62);
+        assert_eq!(u32::from_be_bytes(*b"inpt"), 0x696E_7074);
+        assert_eq!(u32::from_be_bytes(*b"mute"), 0x6D75_7465);
     }
 
     #[test]

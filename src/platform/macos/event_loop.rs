@@ -170,8 +170,8 @@ pub fn run_message_loop_with_hotkey_listener(listener: &HotkeyListener) -> Resul
     result
 }
 
-/// Wake the run loop. Called from other threads when something needs attention.
-pub fn notify_config_changed() {
+/// Wake the run loop immediately so pending tray / overlay / control updates apply without waiting for the 15ms timer.
+pub fn wake_controller_loop() {
     if let Some(source) = wake_source_ref() {
         unsafe { CFRunLoopSourceSignal(source) };
     }
@@ -180,14 +180,20 @@ pub fn notify_config_changed() {
     }
 }
 
+/// Wake the run loop on config changes.
+pub fn notify_config_changed() {
+    wake_controller_loop();
+}
+
 /// Request the run loop to stop. Safe to call from any thread and from signal handlers.
 pub fn request_stop() {
     STOP_REQUESTED.store(true, Ordering::Release);
-    notify_config_changed();
+    wake_controller_loop();
 }
 
 extern "C" fn wake_source_perform(_info: *const c_void) {
-    // No-op: the source only exists to wake CFRunLoop via Signal+WakeUp.
+    crate::platform::macos::tray::poll_pending_tray_states();
+    crate::platform::macos::overlay::poll_pending_overlay();
 }
 
 extern "C" fn controller_timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
