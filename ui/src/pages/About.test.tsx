@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { render, screen } from "@testing-library/react";
 import AboutPage from "../pages/About";
 
@@ -54,5 +56,14 @@ describe("AboutPage", () => {
     expect(screen.queryByText("SenseVoice / Paraformer")).not.toBeInTheDocument();
     expect(screen.queryByText(/© 2026 CodeLab/)).not.toBeInTheDocument();
     expect(screen.queryByText("构建日期")).not.toBeInTheDocument();
+  });
+
+  it("renders app logo pointing to an existing public icon asset", () => {
+    render(<AboutPage config={mockConfig} updateConfig={mockUpdateConfig} />);
+    const logo = screen.getByAltText("Feiyin Logo") as HTMLImageElement;
+    const src = logo.getAttribute("src") ?? "";
+    expect(src).toBe("/icons/256x256.png");
+    const assetPath = path.resolve(__dirname, "../../public", src.replace(/^\/+/, ""));
+    expect(fs.existsSync(assetPath)).toBe(true);
   });
 });

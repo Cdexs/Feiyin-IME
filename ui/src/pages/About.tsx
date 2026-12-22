@@ -95,7 +95,7 @@ const AboutPage: React.FC<Props> = ({ config }) => {
         boxShadow: '0 4px 16px rgba(255, 107, 53, 0.25)'
       }}>
         <img
-          src="/icons/icon-source.png"
+          src="/icons/256x256.png"
           alt="Feiyin Logo"
           style={{ width: '100%', height: '100%', objectFit: 'contain' }}
         />
