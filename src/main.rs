@@ -251,7 +251,6 @@ static STREAMING_STOPPED: AtomicBool = AtomicBool::new(false);
 // identity check so a stale ASR thread from session A can never leak text into session B.
 // STREAMING_STOPPED stays: it governs "late packets within the SAME session after stop",
 // which is orthogonal to generation (cross-session identity). The two gates AND together.
-#[cfg(target_os = "windows")]
 static STREAMING_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// FIX-PREVIEW-HARVEST-380（B）：controller 收到 `HotkeyEvent::Stop` 当刻的
 /// `GetTickCount64()` tick，供 worker 走到 `Injection completed` 时算 `stop_to_inject_ms`
@@ -1114,6 +1113,7 @@ unsafe extern "system" fn edit_subclass_wnd_proc(
 }
 
 /// FLICKER-170-B: 子类前向收口 —— WM_PAINT 合成兜底与消息尾共用同一前向逻辑。
+#[cfg(target_os = "windows")]
 fn forward_edit_old_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let prop_name = PCWSTR(EDIT_OLD_PROC_PROP.as_ptr());
     let old_proc = unsafe { GetPropW(hwnd, prop_name) };
@@ -1466,6 +1466,7 @@ const OVERLAY_BG_DARK: COLORREF = COLORREF(0x110F0D);
 #[cfg(target_os = "windows")]
 const OVERLAY_TEXT_WHITE: COLORREF = COLORREF(0xFFFFFF);
 /// STREAM-SV-463：流式文字末尾「尚未稳定」部分的浅色（模拟流式下一次重解可能改写的字）。
+#[cfg(target_os = "windows")]
 const OVERLAY_TEXT_TENTATIVE: COLORREF = COLORREF(0x8E8E8E);
 // OVERLAY-054-C: unified window border color. Changing this one constant updates
 // every overlay variant; previously 10+ scattered local consts made it easy to miss.
@@ -5829,16 +5830,22 @@ fn draw_processing_overlay(
 //   （标题栏 / 可滚动正文区 / 固定底部按钮区），GDI、D2D、滚轮三处共用。
 // =====================================================================
 /// UI-FOCUSLOST-WINDOW-430：宽度相对现宽放大倍数（Gavin「窗口宽度需要放宽 70%」）。
+#[cfg(target_os = "windows")]
 const PREVIEW_WIDTH_SCALE: f32 = 1.7;
+#[cfg(target_os = "windows")]
 const PREVIEW_TITLE_BAR_H: i32 = 28;
 /// 底部按钮区高度（按钮 18 + 上下留白）——正文区只到它上方，滚动时按钮不动。
+#[cfg(target_os = "windows")]
 const PREVIEW_BOTTOM_BAR_H: i32 = 32;
+#[cfg(target_os = "windows")]
 const PREVIEW_SCROLLBAR_W: i32 = 6;
 /// 滚轮一格的滚动步长（px）。
+#[cfg(target_os = "windows")]
 const PREVIEW_SCROLL_STEP: i32 = 48;
 
 /// UI-FOCUSLOST-WINDOW-430：回显窗尺寸 —— 宽 ×1.7 并夹紧 `max_w`（工作区），
 /// 高取基准 140 且不超工作区 60%（**短文本不必占满屏**）。纯函数。
+#[cfg(target_os = "windows")]
 fn preview_size(work_w: i32, work_h: i32, max_w: i32) -> [i32; 2] {
     let target_w = (PREVIEW_OVERLAY_SIZE[0] as f32 * PREVIEW_WIDTH_SCALE).round() as i32;
     let w = target_w.clamp(PREVIEW_OVERLAY_SIZE[0], max_w.max(PREVIEW_OVERLAY_SIZE[0]));
@@ -5850,6 +5857,7 @@ fn preview_size(work_w: i32, work_h: i32, max_w: i32) -> [i32; 2] {
 }
 
 /// UI-FOCUSLOST-WINDOW-430：回显窗窗口内布局（相对窗口坐标，单一几何源）。
+#[cfg(target_os = "windows")]
 struct PreviewLayout {
     body_left: i32,
     body_top: i32,
@@ -5860,6 +5868,7 @@ struct PreviewLayout {
 }
 
 /// UI-FOCUSLOST-WINDOW-430：正文区在标题栏之下、底部按钮区之上（二者不重叠，按钮固定不随滚动）。
+#[cfg(target_os = "windows")]
 fn preview_layout(w: i32, h: i32) -> PreviewLayout {
     let right_inset = 14 + PREVIEW_SCROLLBAR_W + 4;
     PreviewLayout {
@@ -5871,14 +5880,17 @@ fn preview_layout(w: i32, h: i32) -> PreviewLayout {
         scrollbar_w: PREVIEW_SCROLLBAR_W,
     }
 }
+#[cfg(target_os = "windows")]
 fn preview_body_h(lay: &PreviewLayout) -> i32 {
     (lay.body_bottom - lay.body_top).max(1)
 }
 /// 最大可滚动量（内容高度 − 视口高度，非负）。
+#[cfg(target_os = "windows")]
 fn preview_max_scroll(content_h: i32, body_h: i32) -> i32 {
     (content_h - body_h).max(0)
 }
 /// 滚动偏移夹紧到 `[0, max]`。
+#[cfg(target_os = "windows")]
 fn preview_clamp_scroll(scroll: i32, max: i32) -> i32 {
     scroll.clamp(0, max.max(0))
 }
@@ -6504,11 +6516,15 @@ fn overlay_geometry(status: &OverlayStatus, hwnd: HWND) -> ([i32; 2], [i32; 2]) 
 
 /// UI-HINT-471：单行提示窗几何（D2D `draw_info_overlay` / `draw_error_overlay` 与 GDI 兜底同值）：
 /// 圆点 + 间距后文字起于 28px，右留白 14px；DirectWrite 与 GDI 量宽有细微出入，另留 8px 防贴边出省略号。
+#[cfg(target_os = "windows")]
 const STATUS_TEXT_LEFT: i32 = 28;
+#[cfg(target_os = "windows")]
 const STATUS_TEXT_RIGHT: i32 = 14;
+#[cfg(target_os = "windows")]
 const STATUS_TEXT_SLACK: i32 = 8;
 
 /// UI-HINT-471：单行提示窗宽度 = 文字宽 + 两侧留白，下限原固定宽 240（短提示外观不变），上限屏宽比例（超长仍省略号）。
+#[cfg(target_os = "windows")]
 fn status_overlay_width(text_w: i32, max_w: i32) -> i32 {
     (STATUS_TEXT_LEFT + text_w + STATUS_TEXT_RIGHT + STATUS_TEXT_SLACK)
         .clamp(STATUS_OVERLAY_SIZE[0], max_w.max(STATUS_OVERLAY_SIZE[0]))
