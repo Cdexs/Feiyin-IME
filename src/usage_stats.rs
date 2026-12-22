@@ -119,6 +119,12 @@ pub struct WeekUsage {
 const BUSY_TIMEOUT_MS: u64 = 3000;
 
 fn db_path() -> PathBuf {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        if let Some(dir) = dirs::config_dir().or_else(dirs::data_dir) {
+            return dir.join("feiyin-ime").join("usage-stats.sqlite");
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -169,7 +175,11 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 pub const LOCAL_TERMINAL: &str = "local";
 
 fn open() -> rusqlite::Result<Connection> {
-    let conn = Connection::open(db_path())?;
+    let path = db_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = Connection::open(&path)?;
     // 主程序写、设置界面读是两个进程（同词库库文件做法）。
     conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
     init_schema(&conn)?;

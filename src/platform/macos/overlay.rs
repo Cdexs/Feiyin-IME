@@ -529,6 +529,18 @@ extern "C" fn overlay_timer_callback(
     }
 }
 
+/// 计算 macOS 浮层外框（基于 `NSScreen::visibleFrame()`）：
+/// Cocoa 屏幕坐标系原点在左下角、Y 向上，故从可见工作区底部向上偏移 64pt 并水平居中。
+fn macos_overlay_frame(visible_frame: NSRect, w: f64, h: f64) -> objc2_foundation::CGRect {
+    let x = visible_frame.origin.x + ((visible_frame.size.width - w) / 2.0).max(0.0);
+    let bottom_offset = 64.0_f64.min((visible_frame.size.height - h).max(0.0));
+    let y = visible_frame.origin.y + bottom_offset;
+    objc2_foundation::CGRect::new(
+        objc2_foundation::CGPoint::new(x, y),
+        objc2_foundation::CGSize::new(w, h),
+    )
+}
+
 impl RecordingOverlay {
     /// 创建浮层并立即显示在底部上方 64px。
     ///
@@ -545,14 +557,11 @@ impl RecordingOverlay {
             app.finishLaunching();
         }
 
-        // 主屏居中，底部上方 64px（对应 overlay_geometry）
+        // 主屏居中，可见工作区底部上方 64px（AppKit 屏幕原点在左下角，Y 向上）
         let screen = NSScreen::mainScreen(_mtm)
             .ok_or_else(|| anyhow::anyhow!("NSScreen::mainScreen returned None"))?;
-        let sf = screen.frame();
-        let size = objc2_foundation::CGSize::new(240.0, 36.0);
-        let x = ((sf.size.width - size.width) / 2.0).max(0.0);
-        let y = (sf.size.height - size.height - 64.0).max(0.0);
-        let frame = objc2_foundation::CGRect::new(objc2_foundation::CGPoint::new(x, y), size);
+        let vf: NSRect = unsafe { msg_send![&*screen, visibleFrame] };
+        let frame = macos_overlay_frame(vf, SMALL_OVERLAY_W, SMALL_OVERLAY_H);
 
         // 无边框 + 非激活面板（≈ WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE）
         let style =
@@ -679,15 +688,16 @@ impl RecordingOverlay {
                 return;
             }
         };
-        let sf = screen.frame();
-        let x = ((sf.size.width - w) / 2.0).max(0.0);
-        let y = (sf.size.height - h - 64.0).max(0.0);
-        let frame = objc2_foundation::CGRect::new(
-            objc2_foundation::CGPoint::new(x, y),
-            objc2_foundation::CGSize::new(w, h),
-        );
+        let vf: NSRect = unsafe { msg_send![&*screen, visibleFrame] };
+        let frame = macos_overlay_frame(vf, w, h);
         self.panel.setFrame_display(frame, true);
-        log::info!("overlay resized to {}x{} at ({:.0},{:.0})", w, h, x, y);
+        log::info!(
+            "overlay resized to {}x{} at ({:.0},{:.0})",
+            w,
+            h,
+            frame.origin.x,
+            frame.origin.y
+        );
     }
 
     /// OVERLAY-002-C: 调度 Error 浮层自动关闭（一次性 CFRunLoopTimer）。
@@ -1588,5 +1598,42 @@ mod tests {
                 "非主线程 poll Show 不得建浮层，slot 必须保持 None"
             );
         });
+    }
+
+    #[test]
+    fn overlay_frame_anchors_above_bottom_of_visible_frame() {
+        let vf = NSRect::new(
+            objc2_foundation::CGPoint::new(0.0, 60.0),
+            objc2_foundation::CGSize::new(1440.0, 815.0),
+        );
+        let small = macos_overlay_frame(vf, SMALL_OVERLAY_W, SMALL_OVERLAY_H);
+        assert!((small.origin.x - 600.0).abs() < 0.001);
+        assert!(
+            (small.origin.y - 124.0).abs() < 0.001,
+            "expected bottom-up y=124 (60+64), got {}",
+            small.origin.y
+        );
+
+        let preview = macos_overlay_frame(vf, PREVIEW_OVERLAY_W, PREVIEW_OVERLAY_H);
+        assert!((preview.origin.x - 560.0).abs() < 0.001);
+        assert!((preview.origin.y - 124.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn overlay_frame_preserves_secondary_monitor_origin_and_clamps_short_height() {
+        let secondary = NSRect::new(
+            objc2_foundation::CGPoint::new(1440.0, -100.0),
+            objc2_foundation::CGSize::new(1920.0, 1080.0),
+        );
+        let frame = macos_overlay_frame(secondary, SMALL_OVERLAY_W, SMALL_OVERLAY_H);
+        assert!((frame.origin.x - 2280.0).abs() < 0.001);
+        assert!((frame.origin.y - (-36.0)).abs() < 0.001);
+
+        let tiny = NSRect::new(
+            objc2_foundation::CGPoint::new(0.0, 0.0),
+            objc2_foundation::CGSize::new(300.0, 80.0),
+        );
+        let clamped = macos_overlay_frame(tiny, SMALL_OVERLAY_W, SMALL_OVERLAY_H);
+        assert!((clamped.origin.y - 44.0).abs() < 0.001);
     }
 }

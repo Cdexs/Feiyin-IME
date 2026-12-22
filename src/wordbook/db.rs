@@ -720,6 +720,12 @@ fn finalize_singleword_migration(conn: &Connection) -> Result<()> {
 }
 
 fn db_path() -> PathBuf {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        if let Some(dir) = dirs::config_dir().or_else(dirs::data_dir) {
+            return dir.join("feiyin-ime").join("wordbook.sqlite");
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))

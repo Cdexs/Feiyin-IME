@@ -307,8 +307,12 @@ jobs:
             security import "$RUNNER_TEMP/cert.p12" -P "${MACOS_CODESIGN_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
             security list-keychain -d user -s "$KEYCHAIN_PATH"
             security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$MACOS_DIR/crash-reporter"
+            codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$MACOS_DIR/feiyin-ime-ui"
             codesign --force --timestamp=none --sign "$MACOS_CODESIGN_IDENTITY" "$APP_DIR"
           else
+            codesign --force --sign - "$MACOS_DIR/crash-reporter"
+            codesign --force --sign - "$MACOS_DIR/feiyin-ime-ui"
             codesign --force --sign - "$APP_DIR"
           fi
 

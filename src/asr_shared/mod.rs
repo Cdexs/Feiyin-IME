@@ -11,8 +11,14 @@ pub mod ws_rpc;
 
 use std::path::PathBuf;
 
-/// 数据目录 = 可执行文件所在目录（取不到 ⇒ 当前目录）。
+/// 数据目录 = Windows/测试取可执行文件所在目录；macOS 运行时取 `~/Library/Application Support/feiyin-ime`。
 pub fn data_dir() -> PathBuf {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        if let Some(dir) = dirs::config_dir().or_else(dirs::data_dir) {
+            return dir.join("feiyin-ime");
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -29,6 +35,9 @@ pub fn now_ts() -> i64 {
 
 /// 原子写：先写同目录临时文件再改名（写到一半断电不会留下半截文件）。
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)

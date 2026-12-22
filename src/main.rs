@@ -8724,7 +8724,9 @@ fn handle_hotkey_event(
 #[cfg(target_os = "macos")]
 fn overlay_request_for_event(event: &PipelineEvent) -> platform::OverlayRequest {
     match event {
-        PipelineEvent::RecordingStarted => platform::OverlayRequest::Show,
+        PipelineEvent::RecordingStarted | PipelineEvent::StreamingIdle => {
+            platform::OverlayRequest::Show
+        }
         PipelineEvent::Processing(message) => {
             platform::OverlayRequest::ShowProcessing(message.clone())
         }
@@ -8783,6 +8785,10 @@ fn handle_pipeline_event(event: &PipelineEvent, ui_language: config::UiLanguage)
             log::info!("macOS pipeline: RecordingStarted");
             platform::request_tray_state(TrayState::Recording, ui_language);
         }
+        PipelineEvent::StreamingIdle => {
+            log::debug!("macOS pipeline: StreamingIdle");
+            platform::request_tray_state(TrayState::Recording, ui_language);
+        }
         PipelineEvent::Processing(msg) => {
             log::info!("macOS pipeline: Processing({})", msg);
             platform::request_tray_state(TrayState::Processing, ui_language);
@@ -8837,10 +8843,27 @@ fn main() -> Result<()> {
     // Set log level and output based on debug mode
     if debug_mode {
         // Debug mode: output Debug level logs to file
-        let log_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let log_dir = {
+            #[cfg(all(target_os = "macos", not(test)))]
+            {
+                dirs::config_dir()
+                    .or_else(dirs::data_dir)
+                    .map(|d| d.join("feiyin-ime"))
+                    .unwrap_or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    })
+            }
+            #[cfg(not(all(target_os = "macos", not(test))))]
+            {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+            }
+        };
         std::fs::create_dir_all(&log_dir)?;
         let log_file = log_dir.join("debug.log");
         // Debug mode logging setup
@@ -11222,6 +11245,11 @@ mod overlay_wire_tests {
         );
 
         // ASR-038-B: StreamingText → Show（macOS 侧流式文本暂不渲染，只维持 overlay 可见）
+        assert_eq!(
+            overlay_request_for_event(&PipelineEvent::StreamingIdle),
+            OverlayRequest::Show,
+            "StreamingIdle 必须映射为 Show"
+        );
         assert_eq!(
             overlay_request_for_event(&PipelineEvent::StreamingText(
                 0,

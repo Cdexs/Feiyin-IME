@@ -101,15 +101,16 @@ HINT
   cp target/release/feiyin-ime "$MACOS_DIR/feiyin-ime"
   cp target/release/feiyin-ime-ui "$MACOS_DIR/feiyin-ime-ui"
   cp target/release/crash-reporter "$MACOS_DIR/crash-reporter"
+  chmod +x "$MACOS_DIR/feiyin-ime" "$MACOS_DIR/feiyin-ime-ui" "$MACOS_DIR/crash-reporter"
 
-  # 运行时从 exe_dir 加载的数据文件。
+  # 运行时从 exe_dir 加载的数据文件（只读规则文件）。
   # 注意：必须放 Contents/Resources/（标准布局），并在 MacOS/ 内做相对 symlink——
   # 若直接放 MacOS/ 下，codesign 会把 .toml 当嵌套代码组件，外层签名报
   # "code object is not signed at all"；相对 symlink 目标在 bundle 内，strict 验证也能过。
-  cp itn-rules.toml "$RES_DIR/itn-rules.toml"
-  cp scene-rules.toml "$RES_DIR/scene-rules.toml"
-  ln -s ../Resources/itn-rules.toml "$MACOS_DIR/itn-rules.toml"
-  ln -s ../Resources/scene-rules.toml "$MACOS_DIR/scene-rules.toml"
+  for f in itn-rules.toml scene-rules.toml homophone-rules.toml wordbook-rules.toml; do
+    cp "$f" "$RES_DIR/$f"
+    ln -s "../Resources/$f" "$MACOS_DIR/$f"
+  done
 
   # 图标
   cp src-tauri/icons/icon.icns "$RES_DIR/icon.icns"
@@ -118,8 +119,10 @@ HINT
   cp scripts/Info.plist "$APP_DIR/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $VERSION" "$APP_DIR/Contents/Info.plist"
 
-  # 签名（BUNDLE-002）：去掉已废弃的 --deep（Apple 官方不推荐）。FLASH-P3-A：已无嵌套 dylib。
+  # 签名（BUNDLE-002）：由内向外签名（辅助二进制 -> 主应用包），去掉已废弃的 --deep。FLASH-P3-A：已无嵌套 dylib。
   echo "  codesign app bundle..."
+  codesign --force --timestamp=none --sign "$CODESIGN_IDENTITY" "$MACOS_DIR/crash-reporter"
+  codesign --force --timestamp=none --sign "$CODESIGN_IDENTITY" "$MACOS_DIR/feiyin-ime-ui"
   codesign --force --timestamp=none --sign "$CODESIGN_IDENTITY" "$APP_DIR"
 
   # 验证签名：bundle 内已无指向仓库的 models symlink（FLASH-P3-A），严格验证。

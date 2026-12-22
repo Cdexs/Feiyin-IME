@@ -88,6 +88,12 @@ pub struct CrashReport {
 
 /// 获取崩溃报告存储路径
 fn get_crash_report_path() -> PathBuf {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        if let Some(dir) = dirs::config_dir().or_else(dirs::data_dir) {
+            return dir.join("feiyin-ime").join("crash.json");
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))

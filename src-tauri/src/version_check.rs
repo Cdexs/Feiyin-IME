@@ -17,6 +17,12 @@ pub struct VersionInfo {
 
 impl VersionInfo {
     fn cache_path() -> Option<PathBuf> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            if let Some(dir) = dirs::config_dir().or_else(dirs::data_dir) {
+                return Some(dir.join("feiyin-ime").join(CACHE_FILE));
+            }
+        }
         std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -55,6 +61,9 @@ fn save_cache(info: &VersionInfo) -> std::io::Result<()> {
         Some(p) => p,
         None => return Ok(()),
     };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let json = serde_json::to_string_pretty(info)?;
     std::fs::write(&path, json)
 }
