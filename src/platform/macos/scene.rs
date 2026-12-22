@@ -206,6 +206,7 @@ fn frontmost_application_pid() -> Option<pid_t> {
 /// `NSWorkspace.sharedWorkspace.frontmostApplication` → `processIdentifier`。
 /// 用 objc2 `msg_send` 动态调用，避免依赖 `NSWorkspace` feature。
 fn ns_workspace_frontmost_pid() -> Option<pid_t> {
+    use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{msg_send, msg_send_id};
 
