@@ -197,9 +197,10 @@ fn frontmost_cg_window_id() -> Option<CGWindowID> {
     None
 }
 
-/// 前台应用 pid。先试 NSWorkspace（无需辅助功能权限），再试 AX，均失败 → None。
+/// 前台应用 pid。优先用 AX `kAXFocusedApplicationAttribute`（跨线程实时 IPC 无主线程通知延迟），
+/// 权限未就绪或失败时降级 `NSWorkspace.sharedWorkspace.frontmostApplication`。均失败 → None。
 fn frontmost_application_pid() -> Option<pid_t> {
-    ns_workspace_frontmost_pid().or_else(ax_frontmost_pid)
+    ax_frontmost_pid().or_else(ns_workspace_frontmost_pid)
 }
 
 /// `NSWorkspace.sharedWorkspace.frontmostApplication` → `processIdentifier`。
@@ -210,8 +211,9 @@ fn ns_workspace_frontmost_pid() -> Option<pid_t> {
 
     unsafe {
         let cls = objc2::runtime::AnyClass::get("NSWorkspace")?;
-        let shared: objc2::rc::Retained<AnyObject> = msg_send_id![cls, sharedWorkspace];
-        let frontmost: objc2::rc::Retained<AnyObject> = msg_send_id![&shared, frontmostApplication];
+        let shared: Retained<AnyObject> = msg_send_id![cls, sharedWorkspace];
+        let frontmost: Option<Retained<AnyObject>> = msg_send_id![&shared, frontmostApplication];
+        let frontmost = frontmost?;
         let pid: i32 = msg_send![&frontmost, processIdentifier];
         if pid > 0 {
             Some(pid as pid_t)

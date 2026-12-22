@@ -13,21 +13,74 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_V,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FocusLostDuringInjectionError {
+    expected: usize,
+    actual: usize,
+}
+
+impl std::fmt::Display for FocusLostDuringInjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "target window lost focus during injection (expected={}, actual={})",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for FocusLostDuringInjectionError {}
+
+fn focus_lost_for_window(expected_window: usize, current_window: usize) -> bool {
+    expected_window != 0 && current_window != expected_window
+}
+
+fn ensure_window_focused(expected_window: usize) -> Result<()> {
+    if expected_window == 0 {
+        return Ok(());
+    }
+    let current = super::event_loop::foreground_window_id();
+    if focus_lost_for_window(expected_window, current) {
+        return Err(FocusLostDuringInjectionError {
+            expected: expected_window,
+            actual: current,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Inject text into the currently focused input field.
 pub fn inject_text(text: &str, use_clipboard: bool, delay_ms: u64) -> Result<()> {
+    inject_text_for_window(text, use_clipboard, delay_ms, 0)
+}
+
+/// Inject text only while `expected_window` (if non-zero) stays in the foreground.
+pub fn inject_text_for_window(
+    text: &str,
+    use_clipboard: bool,
+    delay_ms: u64,
+    expected_window: usize,
+) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
+    ensure_window_focused(expected_window)?;
     if use_clipboard {
-        match inject_via_clipboard(text, delay_ms) {
+        match inject_via_clipboard(text, delay_ms, expected_window) {
             Ok(_) => return Ok(()),
-            Err(e) => log::warn!(
-                "Clipboard injection failed: {}, falling back to SendInput",
-                e
-            ),
+            Err(e) => {
+                if e.is::<FocusLostDuringInjectionError>() {
+                    return Err(e);
+                }
+                log::warn!(
+                    "Clipboard injection failed: {}, falling back to SendInput",
+                    e
+                );
+            }
         }
     }
-    inject_via_send_input(text)
+    inject_via_send_input(text, expected_window)
 }
 
 /// Copy text to system clipboard (alias for main.rs compatibility)
@@ -35,16 +88,25 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     set_clipboard_text(text)
 }
 
-fn inject_via_clipboard(text: &str, delay_ms: u64) -> Result<()> {
+fn inject_via_clipboard(text: &str, delay_ms: u64, expected_window: usize) -> Result<()> {
+    ensure_window_focused(expected_window)?;
     let old_content = get_clipboard_text();
     set_clipboard_text(text)?;
     std::thread::sleep(std::time::Duration::from_millis(50));
-    send_ctrl_v()?;
-    std::thread::sleep(std::time::Duration::from_millis(delay_ms.max(50)));
+    if let Err(err) = ensure_window_focused(expected_window) {
+        if let Some(old) = old_content {
+            let _ = set_clipboard_text(&old);
+        }
+        return Err(err);
+    }
+    let send_result = send_ctrl_v();
+    if send_result.is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms.max(50)));
+    }
     if let Some(old) = old_content {
         let _ = set_clipboard_text(&old);
     }
-    Ok(())
+    send_result
 }
 
 fn set_clipboard_text(text: &str) -> Result<()> {
@@ -114,7 +176,12 @@ fn send_ctrl_v() -> Result<()> {
         make_vk_input(VK_V.0, true),
         make_vk_input(VK_CONTROL.0, true),
     ];
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        return Err(anyhow!(
+            "SendInput(Ctrl+V) inserted 0 events (blocked by UIPI or focus loss)"
+        ));
+    }
     Ok(())
 }
 
@@ -130,7 +197,8 @@ fn make_vk_input(vk: u16, key_up: bool) -> INPUT {
     input
 }
 
-fn inject_via_send_input(text: &str) -> Result<()> {
+fn inject_via_send_input(text: &str, expected_window: usize) -> Result<()> {
+    ensure_window_focused(expected_window)?;
     let inputs: Vec<INPUT> = text
         .encode_utf16()
         .flat_map(|wc| {
@@ -151,7 +219,37 @@ fn inject_via_send_input(text: &str) -> Result<()> {
         .collect();
 
     if !inputs.is_empty() {
-        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Err(anyhow!(
+                "SendInput(Unicode) inserted 0 events (blocked by UIPI or focus loss)"
+            ));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_lost_for_window_truth_table() {
+        assert!(!focus_lost_for_window(0, 0));
+        assert!(!focus_lost_for_window(0, 123));
+        assert!(!focus_lost_for_window(123, 123));
+        assert!(focus_lost_for_window(123, 0));
+        assert!(focus_lost_for_window(123, 456));
+    }
+
+    #[test]
+    fn focus_lost_error_downcasts_cleanly() {
+        let err: anyhow::Error = FocusLostDuringInjectionError {
+            expected: 100,
+            actual: 200,
+        }
+        .into();
+        assert!(err.is::<FocusLostDuringInjectionError>());
+        assert!(err.to_string().contains("expected=100, actual=200"));
+    }
 }

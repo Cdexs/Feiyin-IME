@@ -18,7 +18,7 @@
 //! | autolaunch | `enable`, `disable`, `is_enabled` |
 //! | event_loop | `create_controller_window`, `destroy_controller_window`, `run_message_loop`, `foreground_window_id` |
 //! | hotkey | `notify_config_changed`, `HotkeyEvent`, `HotkeyListener` |
-//! | injection | `copy_text_to_clipboard`, `inject_text` |
+//! | injection | `copy_text_to_clipboard`, `inject_text`, `inject_text_for_window` |
 //! | scene | `capture_scene_signals`, `capture_scene_signals_by_id` |
 //!
 //! ### 平台中立符号（两侧签名完全一致，共享代码可直接调用）
@@ -74,8 +74,9 @@ mod windows;
 pub use windows::{
     capture_scene_signals, capture_scene_signals_by_id, copy_text_to_clipboard,
     create_controller_window, destroy_controller_window, disable, enable, foreground_window_id,
-    inject_text, is_enabled, notify_config_changed, notify_translate_poll_stop, run_message_loop,
-    take_last_hook_event_tick, HotkeyEvent, HotkeyListener,
+    inject_text, inject_text_for_window, is_enabled, notify_config_changed,
+    notify_translate_poll_stop, run_message_loop, take_last_hook_event_tick, HotkeyEvent,
+    HotkeyListener,
 };
 
 #[cfg(target_os = "macos")]
@@ -84,9 +85,10 @@ mod macos;
 pub use macos::{
     capture_scene_signals, capture_scene_signals_by_id, copy_text_to_clipboard,
     create_controller_window, destroy_controller_window, disable, enable, foreground_window_id,
-    inject_text, is_enabled, notify_config_changed, notify_translate_poll_stop, request_stop,
-    restore_window_focus, run_message_loop, run_message_loop_with_hotkey_listener,
-    set_recording_active, HotkeyEvent, HotkeyListener, TrayCommand,
+    inject_text, inject_text_for_window, is_enabled, notify_config_changed,
+    notify_translate_poll_stop, request_stop, restore_window_focus, run_message_loop,
+    run_message_loop_with_hotkey_listener, set_recording_active, HotkeyEvent, HotkeyListener,
+    TrayCommand,
 };
 // TRAY-FIX-001: macOS status bar tray (NSStatusItem) — 单独导出，避免在顶行列表混淆。
 #[cfg(target_os = "macos")]

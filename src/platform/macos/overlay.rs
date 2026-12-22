@@ -412,6 +412,7 @@ pub fn poll_pending_overlay() {
                         overlay.end_editing();
                         overlay.cancel_auto_close();
                         overlay.set_mode(OverlayMode::Preview(text));
+                        overlay.show();
                     }
                     OverlayRequest::Hide | OverlayRequest::RestoreAndHide => {
                         unreachable!("handled above")
@@ -1014,6 +1015,8 @@ impl RecordingOverlay {
             }
         };
 
+        *self.mode.lock().unwrap() = mode;
+
         {
             let mut anim = self.width_anim.lock().unwrap();
             anim.target_w = target_w;
@@ -1025,7 +1028,6 @@ impl RecordingOverlay {
             }
         }
 
-        *self.mode.lock().unwrap() = mode;
         unsafe {
             self.view.setNeedsDisplay(true);
         }
@@ -1132,7 +1134,18 @@ extern "C" fn auto_close_callback(
     _timer: core_foundation_sys::runloop::CFRunLoopTimerRef,
     _info: *mut c_void,
 ) {
-    request_overlay(OverlayRequest::Hide);
+    OVERLAY.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let should_hide = slot.as_ref().is_some_and(|o| {
+            o.mode
+                .try_lock()
+                .ok()
+                .is_some_and(|m| matches!(*m, OverlayMode::Error(_) | OverlayMode::Info(_)))
+        });
+        if should_hide && slot.take().is_some() {
+            log::info!("overlay auto-closed (error/info timer)");
+        }
+    });
 }
 
 unsafe fn create_auto_close_timer(

@@ -29,7 +29,7 @@ pub use autolaunch::{disable, enable, is_enabled};
 pub use hotkey::{
     notify_translate_poll_stop, set_recording_active, HotkeyEvent, HotkeyListener,
 };
-pub use injection::{copy_text_to_clipboard, inject_text};
+pub use injection::{copy_text_to_clipboard, inject_text, inject_text_for_window};
 pub use tray::{
     build_tray, poll_pending_tray_states, request_tray_state, set_tray, shutdown_tray,
     StatusBarTray, TrayCommand,

@@ -17,34 +17,92 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FocusLostDuringInjectionError {
+    expected: usize,
+    actual: usize,
+}
+
+impl std::fmt::Display for FocusLostDuringInjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "target window lost focus during injection (expected={}, actual={})",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for FocusLostDuringInjectionError {}
+
+fn focus_lost_for_window(expected_window: usize, current_window: usize) -> bool {
+    expected_window != 0 && current_window != expected_window
+}
+
+fn ensure_window_focused(expected_window: usize) -> Result<()> {
+    if expected_window == 0 {
+        return Ok(());
+    }
+    let current = super::scene::foreground_window_id();
+    if focus_lost_for_window(expected_window, current) {
+        return Err(FocusLostDuringInjectionError {
+            expected: expected_window,
+            actual: current,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub fn inject_text(text: &str, use_clipboard: bool, delay_ms: u64) -> Result<()> {
+    inject_text_for_window(text, use_clipboard, delay_ms, 0)
+}
+
+pub fn inject_text_for_window(
+    text: &str,
+    use_clipboard: bool,
+    delay_ms: u64,
+    expected_window: usize,
+) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
 
+    ensure_window_focused(expected_window)?;
+
     // Tier 1: Accessibility API direct write — never touches the clipboard.
-    match inject_via_ax(text) {
+    match inject_via_ax(text, expected_window) {
         Ok(role) => {
             log::info!("text injected via AX (role={role}, clipboard untouched)");
             return Ok(());
         }
-        Err(err) => log::info!(
-            "AX injection unavailable ({}), falling back to clipboard",
-            err
-        ),
-    }
-
-    if use_clipboard {
-        match inject_via_clipboard(text, delay_ms) {
-            Ok(()) => return Ok(()),
-            Err(err) => log::warn!(
-                "macOS clipboard injection failed: {}, falling back to enigo.text()",
+        Err(err) => {
+            if err.is::<FocusLostDuringInjectionError>() {
+                return Err(err);
+            }
+            log::info!(
+                "AX injection unavailable ({}), falling back to clipboard",
                 err
-            ),
+            );
         }
     }
 
-    inject_via_enigo_text(text)
+    if use_clipboard {
+        match inject_via_clipboard(text, delay_ms, expected_window) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if err.is::<FocusLostDuringInjectionError>() {
+                    return Err(err);
+                }
+                log::warn!(
+                    "macOS clipboard injection failed: {}, falling back to enigo.text()",
+                    err
+                );
+            }
+        }
+    }
+
+    inject_via_enigo_text(text, expected_window)
 }
 
 pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
@@ -63,7 +121,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
 ///   `AXRole`, used for diagnostic logging only.
 /// - All CF objects created with Create/Copy semantics are wrapped with
 ///   `CFType::wrap_under_create_rule` and released on drop.
-fn inject_via_ax(text: &str) -> Result<String> {
+fn inject_via_ax(text: &str, expected_window: usize) -> Result<String> {
     unsafe {
         // System-wide element: Create rule → caller owns the reference.
         let system_wide_ref = AXUIElementCreateSystemWide();
@@ -125,6 +183,8 @@ fn inject_via_ax(text: &str) -> Result<String> {
             ));
         }
 
+        ensure_window_focused(expected_window)?;
+
         // Set selected text to the desired value.
         let value = CFString::new(text);
         let err = AXUIElementSetAttributeValue(
@@ -159,11 +219,18 @@ fn ax_role_description(element: AXUIElementRef) -> String {
     }
 }
 
-fn inject_via_clipboard(text: &str, delay_ms: u64) -> Result<()> {
+fn inject_via_clipboard(text: &str, delay_ms: u64, expected_window: usize) -> Result<()> {
+    ensure_window_focused(expected_window)?;
     let old_content = get_clipboard_text().ok();
     set_clipboard_text(text)?;
 
     thread::sleep(Duration::from_millis(50));
+    if let Err(err) = ensure_window_focused(expected_window) {
+        if let Some(old) = old_content {
+            let _ = set_clipboard_text(&old);
+        }
+        return Err(err);
+    }
     let send_result = send_command_v();
     if send_result.is_ok() {
         thread::sleep(Duration::from_millis(delay_ms.max(50)));
@@ -181,7 +248,8 @@ fn inject_via_clipboard(text: &str, delay_ms: u64) -> Result<()> {
     send_result
 }
 
-fn inject_via_enigo_text(text: &str) -> Result<()> {
+fn inject_via_enigo_text(text: &str, expected_window: usize) -> Result<()> {
+    ensure_window_focused(expected_window)?;
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|err| anyhow!("failed to initialize enigo: {err}"))?;
     enigo
@@ -279,3 +347,28 @@ type AXError = i32;
 
 const AX_ERR_SUCCESS: AXError = 0;
 const AX_MSG_TIMEOUT_SECS: f32 = 0.5;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_lost_for_window_truth_table() {
+        assert!(!focus_lost_for_window(0, 0));
+        assert!(!focus_lost_for_window(0, 123));
+        assert!(!focus_lost_for_window(123, 123));
+        assert!(focus_lost_for_window(123, 0));
+        assert!(focus_lost_for_window(123, 456));
+    }
+
+    #[test]
+    fn focus_lost_error_downcasts_cleanly() {
+        let err: anyhow::Error = FocusLostDuringInjectionError {
+            expected: 100,
+            actual: 200,
+        }
+        .into();
+        assert!(err.is::<FocusLostDuringInjectionError>());
+        assert!(err.to_string().contains("expected=100, actual=200"));
+    }
+}

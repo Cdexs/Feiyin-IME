@@ -1836,6 +1836,12 @@ fn run_overlay_thread(
                             state.text_hit_rect = None;
                             // UI-FOCUSLOST-WINDOW-430：新回显窗从顶部开始。
                             state.preview_scroll = 0;
+                            if matches!(request.status, OverlayStatus::FocusLost { .. }) {
+                                // 排掉此前在其他窗口按 ESC 残留的 0x0001 转变位，防止 FocusLost 首帧前误自闭（同 ESC-188）。
+                                unsafe {
+                                    let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
+                                }
+                            }
                             // OVERLAY-051-A: preserve last_streaming_text across status changes.
                             // Only clear it on a fresh Recording session.
                             // UI-REC-472：本地实时开录不再经过波纹窗（Recording），直接「请说话...」窗 ⇒
@@ -7492,10 +7498,11 @@ fn process_controller_events(
                             }
                             if focus_ok {
                                 let config = clone_runtime_config(&runtime_config_for_focus);
-                                if let Err(e) = platform::inject_text(
+                                if let Err(e) = platform::inject_text_for_window(
                                     &text_to_inject,
                                     config.injection.use_clipboard,
                                     config.injection.clipboard_delay_ms,
+                                    target_hwnd,
                                 ) {
                                     log::error!(
                                         "OVERLAY-054-A: inject text failed after focus restore: {}",
@@ -9836,32 +9843,37 @@ fn deliver_final(
         send_event(event_tx, PipelineEvent::FocusLost(final_text));
     } else {
         log::info!("Injecting text...");
-        if let Err(e) = platform::inject_text(
+        if let Err(e) = platform::inject_text_for_window(
             &final_text,
             config.injection.use_clipboard,
             config.injection.clipboard_delay_ms,
+            target_hwnd,
         ) {
-            log::error!("Injection failed: {}", e);
-        } else {
-            log::info!("Injection completed successfully");
-            // FIX-PREVIEW-HARVEST-380（B）：松键(stop) → 最终上屏的时延。
-            // 🔴 run_pipeline_core 是平台中立共享代码，只有 Windows 有该埋点
-            //（macOS 无 hook tick，结论「不适用」）。
-            #[cfg(target_os = "windows")]
-            {
-                if log::log_enabled!(log::Level::Debug) {
-                    let stop_tick = STOP_RECEIVED_TICK.load(Ordering::Acquire);
-                    if stop_tick != 0 {
-                        log::debug!(
-                            "[LocalRT-DBG-380] stop_to_inject_ms={}",
-                            (unsafe { GetTickCount64() } as u32).wrapping_sub(stop_tick as u32)
-                        );
-                    }
+            log::warn!(
+                "Injection aborted or failed (showing FocusLost preview): {}",
+                e
+            );
+            send_event(event_tx, PipelineEvent::FocusLost(final_text));
+            return;
+        }
+        log::info!("Injection completed successfully");
+        // FIX-PREVIEW-HARVEST-380（B）：松键(stop) → 最终上屏的时延。
+        // 🔴 run_pipeline_core 是平台中立共享代码，只有 Windows 有该埋点
+        //（macOS 无 hook tick，结论「不适用」）。
+        #[cfg(target_os = "windows")]
+        {
+            if log::log_enabled!(log::Level::Debug) {
+                let stop_tick = STOP_RECEIVED_TICK.load(Ordering::Acquire);
+                if stop_tick != 0 {
+                    log::debug!(
+                        "[LocalRT-DBG-380] stop_to_inject_ms={}",
+                        (unsafe { GetTickCount64() } as u32).wrapping_sub(stop_tick as u32)
+                    );
                 }
             }
-            // FLASH-P3-A：WORDBOOK-HITCOUNT-263 上屏后记词频只服务本地精解档（Accuracy / LocalRealtime 的热词排序），
-            // 随本地引擎删除；连 flashasr 的词库命中回传属 P3-B。
         }
+        // FLASH-P3-A：WORDBOOK-HITCOUNT-263 上屏后记词频只服务本地精解档（Accuracy / LocalRealtime 的热词排序），
+        // 随本地引擎删除；连 flashasr 的词库命中回传属 P3-B。
         send_event(event_tx, PipelineEvent::Done);
         // FORMAT-LLM-001-CORE (DEC-031-③): LLM 格式化失败 → 注入兜底原文后
         // 发 FormatFailed overlay 提示（2500ms），让用户知道检查 LLM 配置。
@@ -11297,6 +11309,55 @@ mod focus_lost_logic_tests {
     fn focus_lost_different_nonzero() {
         // target=123, current=456 → true（焦点确实丢失）
         assert!(focus_lost(123, 456));
+    }
+
+    #[test]
+    fn focus_lost_drains_stale_escape_before_polling() {
+        let lines = crate::guard_prod_lines::prod_lines_excluding_cfg_test(crate::MAIN_RS_SRC);
+        let focus_show_guard = lines
+            .iter()
+            .position(|l| l.contains(concat!("OverlayStatus::FocusLost", " { .. } => {")))
+            .expect("FocusLost overlay arm anchor");
+        // 确认 OverlayCommand::Show 切入 FocusLost 时先排掉陈旧 VK_ESCAPE 转变位
+        //（注意 :1798 尺寸判定也有 `matches!(request.status, OverlayStatus::FocusLost { .. })`，故取紧邻其后的块）
+        let has_drain = lines[..focus_show_guard]
+            .iter()
+            .enumerate()
+            .any(|(i, l)| {
+                l.contains(concat!("OverlayStatus::FocusLost", " { .. })"))
+                    && lines[i..(i + 6).min(focus_show_guard)]
+                        .join("\n")
+                        .contains(concat!("GetAsyncKeyState(VK_ESCAPE", ""))
+            });
+        assert!(
+            has_drain,
+            "进入 FocusLost 前必须空读 GetAsyncKeyState(VK_ESCAPE) 排掉陈旧 0x0001 位"
+        );
+    }
+
+    #[test]
+    fn deliver_final_uses_checked_injection_and_falls_back_to_focus_lost() {
+        let lines = crate::guard_prod_lines::prod_lines_excluding_cfg_test(crate::MAIN_RS_SRC);
+        let start = lines
+            .iter()
+            .position(|l| l.starts_with(concat!("fn deliver_final", "(")))
+            .expect("deliver_final 定义锚点");
+        let end = (start + 1..lines.len())
+            .find(|&i| lines[i].starts_with("fn "))
+            .unwrap_or(lines.len());
+        let body = lines[start..end].join("\n");
+        assert!(
+            body.contains(concat!("inject_text_for_window", "(")),
+            "deliver_final 必须使用带 target_hwnd 校验的 inject_text_for_window 防止注入前切焦误粘贴"
+        );
+        let err_branch = body
+            .find(concat!("if let Err(e) = platform::inject_text_for_window", ""))
+            .expect("deliver_final 必须显式处理 inject_text_for_window 返回 Err");
+        let after_err = &body[err_branch..];
+        assert!(
+            after_err.contains(concat!("PipelineEvent::FocusLost", "(final_text)")),
+            "注入中止或失败时必须发送 PipelineEvent::FocusLost(final_text) 展示失焦反显窗口"
+        );
     }
 }
 
