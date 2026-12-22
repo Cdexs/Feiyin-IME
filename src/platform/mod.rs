@@ -84,8 +84,9 @@ mod macos;
 pub use macos::{
     capture_scene_signals, capture_scene_signals_by_id, copy_text_to_clipboard,
     create_controller_window, destroy_controller_window, disable, enable, foreground_window_id,
-    inject_text, is_enabled, notify_config_changed, request_stop, run_message_loop,
-    run_message_loop_with_hotkey_listener, HotkeyEvent, HotkeyListener, TrayCommand,
+    inject_text, is_enabled, notify_config_changed, notify_translate_poll_stop, request_stop,
+    restore_window_focus, run_message_loop, run_message_loop_with_hotkey_listener,
+    set_recording_active, HotkeyEvent, HotkeyListener, TrayCommand,
 };
 // TRAY-FIX-001: macOS status bar tray (NSStatusItem) — 单独导出，避免在顶行列表混淆。
 #[cfg(target_os = "macos")]
@@ -96,7 +97,10 @@ pub use macos::{
 // OVERLAY-WIRE-001: macOS recording overlay (NSPanel + CGContext) 跨线程请求通道。
 // 仿 tray 模式单独导出；poll_pending_overlay 走 event_loop 内部路径不导出。
 #[cfg(target_os = "macos")]
-pub use macos::{init_overlay_levels, request_overlay, shutdown_overlay, OverlayRequest};
+pub use macos::{
+    init_overlay_events, init_overlay_levels, is_overlay_editing_active, request_overlay,
+    shutdown_overlay, MacOverlayUiEvent, OverlayRequest,
+};
 
 use std::sync::{Arc, RwLock};
 

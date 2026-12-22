@@ -318,4 +318,45 @@ describe("ShortcutSetting — 中文输出快捷方式 + 合规检查（SC-SCRIP
     expect(saved.shortcuts.llm_toggle).toEqual({ modifier: 0xa3, key: 0x31 });
     expect(saved.shortcuts.strip_trailing_toggle).toEqual({ modifier: 0xa3, key: 0x32 });
   });
+
+  it("SC-UI-060-MAC: macOS 保留 右Ctrl+1 兼容的同时支持录制 左/右 Command + 字母/数字及 0x0008 冲突校验", () => {
+    const platSpy = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { updateConfig } = renderSetting(makeConfig(), "llm_toggle");
+      // 默认 右Ctrl+1 依然显示兼容
+      expect(screen.getByText("右Ctrl+1")).toBeInTheDocument();
+      const dialog = openDialog();
+      expect(within(dialog).getByText(zhHans.shortcut_rule_hint_mac)).toBeInTheDocument();
+      const box = startCapture(dialog);
+      fireEvent.keyDown(box, { code: "MetaLeft" });
+      expect(box).toHaveTextContent("左Cmd+");
+      fireEvent.keyDown(box, { code: "KeyK" });
+      expect(within(dialog).getByRole("button", { name: "左Cmd+K" })).toBeInTheDocument();
+      fireEvent.click(saveButton(dialog));
+      expect(updateConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          shortcuts: expect.objectContaining({
+            llm_toggle: { modifier: 0x5b, key: 0x4b },
+          }),
+        })
+      );
+
+      // Command 组合与录音热键 Cmd+K (vk=0x4B, modifiers=0x0008) 冲突校验（不误判为 Ctrl）
+      expect(
+        shortcutConflict(
+          { modifier: 0x5b, key: 0x4b },
+          makeConfig({ hotkey: { vk_code: 0x4b, modifiers: 0x0008 } })
+        )
+      ).toBe("combo");
+      expect(
+        shortcutConflict(
+          { modifier: 0x5b, key: 0x4b },
+          makeConfig({ hotkey: { vk_code: 0x4b, modifiers: 0x0002 } })
+        )
+      ).toBeNull();
+    } finally {
+      platSpy.mockRestore();
+    }
+  });
 });
+

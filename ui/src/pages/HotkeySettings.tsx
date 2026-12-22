@@ -7,6 +7,11 @@ interface Props {
   updateConfig: (cfg: any) => void;
 }
 
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /mac/i.test(navigator.platform || navigator.userAgent || '');
+}
+
 const CODE_TO_VK: { [key: string]: number } = {
   'KeyA': 0x41, 'KeyB': 0x42, 'KeyC': 0x43, 'KeyD': 0x44, 'KeyE': 0x45,
   'KeyF': 0x46, 'KeyG': 0x47, 'KeyH': 0x48, 'KeyI': 0x49, 'KeyJ': 0x4A,
@@ -21,6 +26,7 @@ const CODE_TO_VK: { [key: string]: number } = {
   'F11': 0x7A, 'F12': 0x7B,
   'ControlRight': 0xA3, 'AltRight': 0xA5,
   'ShiftRight': 0xA1, 'ControlLeft': 0xA2, 'AltLeft': 0xA4, 'ShiftLeft': 0xA0,
+  'MetaLeft': 0x5B, 'MetaRight': 0x5C,
   'Space': 0x20, 'Enter': 0x0D, 'Backspace': 0x08, 'Tab': 0x09,
   'Escape': 0x1B, 'Insert': 0x2D, 'Delete': 0x2E, 'Home': 0x24, 'End': 0x23,
   'PageUp': 0x21, 'PageDown': 0x22,
@@ -41,6 +47,7 @@ const VK_TO_LABEL: { [key: number]: string } = {
   0x35: '5', 0x36: '6', 0x37: '7', 0x38: '8', 0x39: '9',
   0xA3: 'Right Ctrl', 0xA5: 'Right Alt',
   0xA1: 'Right Shift', 0xA2: 'Left Ctrl', 0xA4: 'Left Alt', 0xA0: 'Left Shift',
+  0x5B: 'Left Win', 0x5C: 'Right Win',
 };
 
 const MOD_LABELS: { [key: number]: string } = {
@@ -53,28 +60,34 @@ const MOD_LABELS: { [key: number]: string } = {
 type T = ReturnType<typeof getTranslations>;
 
 /** 界面显示用键名：分左右的修饰键走 i18n（左Ctrl / Right Ctrl …，Gavin 10-14「UI……文字一定都要走i18n」）；
- *  F1、A、1 这类键帽名各语言通用。🔴 写进配置的 display_name 仍用 VK_TO_LABEL 英文规范名（数据格式不变）。 */
+ *  F1、A、1 这类键帽名各语言通用。🔴 写进配置的 display_name 仍用英文规范名（macOS Command 记为 Left/Right Cmd）。 */
 function keyLabel(vk: number, t?: T): string {
+  const mac = isMacPlatform();
   if (t) {
     switch (vk) {
       case 0xA2: return t.shortcut_mod_left_ctrl;
       case 0xA3: return t.shortcut_mod_right_ctrl;
-      case 0xA4: return t.shortcut_mod_left_alt;
-      case 0xA5: return t.shortcut_mod_right_alt;
+      case 0xA4: return mac ? t.shortcut_mod_left_opt : t.shortcut_mod_left_alt;
+      case 0xA5: return mac ? t.shortcut_mod_right_opt : t.shortcut_mod_right_alt;
+      case 0x5B: return mac ? t.shortcut_mod_left_cmd : t.key_left_win;
+      case 0x5C: return mac ? t.shortcut_mod_right_cmd : t.key_right_win;
       case 0xA0: return t.key_left_shift;
       case 0xA1: return t.key_right_shift;
     }
   }
+  if (vk === 0x5B) return mac ? 'Left Cmd' : 'Left Win';
+  if (vk === 0x5C) return mac ? 'Right Cmd' : 'Right Win';
   return VK_TO_LABEL[vk] ?? vk.toString();
 }
 
 /** 传 `t` = 界面显示（本地化）；不传 = 写入配置的规范名。 */
 function getHotkeyDisplayName(vkCode: number, modifiers: number, t?: T): string {
+  const mac = isMacPlatform();
   const parts: string[] = [];
   if (modifiers & 0x0002) parts.push(MOD_LABELS[0x0002]);
-  if (modifiers & 0x0001) parts.push(MOD_LABELS[0x0001]);
+  if (modifiers & 0x0001) parts.push(t && mac ? 'Option' : MOD_LABELS[0x0001]);
   if (modifiers & 0x0004) parts.push(MOD_LABELS[0x0004]);
-  if (modifiers & 0x0008) parts.push(MOD_LABELS[0x0008]);
+  if (modifiers & 0x0008) parts.push(mac ? 'Cmd' : MOD_LABELS[0x0008]);
   parts.push(keyLabel(vkCode, t));
   return parts.join('+');
 }
@@ -210,7 +223,7 @@ const HotkeySettingsPage: React.FC<Props> = ({ config, updateConfig }) => {
       };
       updateConfig({ ...config, hotkey: newHotkey });
     } else {
-      const displayName = VK_TO_LABEL[translationVkCode] || translationVkCode.toString();
+      const displayName = keyLabel(translationVkCode);
       updateConfig({
         ...config,
         translation: { ...translation, vk_code: translationVkCode, display_name: displayName }
@@ -289,7 +302,7 @@ const HotkeySettingsPage: React.FC<Props> = ({ config, updateConfig }) => {
     if (e.altKey) modifiers |= 0x0001;
     if (e.ctrlKey && !isAltGr) modifiers |= 0x0002;
     if (e.shiftKey) modifiers |= 0x0004;
-    if (e.getModifierState('Meta')) modifiers |= 0x0008;
+    if (e.metaKey || e.getModifierState('Meta')) modifiers |= 0x0008;
 
     hadNonModifierKeyRef.current = true;
     checkAndApplyVoiceHotkey(vkCode, modifiers);
@@ -335,7 +348,7 @@ const HotkeySettingsPage: React.FC<Props> = ({ config, updateConfig }) => {
     if (e.altKey) modifiers |= 0x0001;
     if (e.ctrlKey && !isAltGrUp && !altGrSynthWasActive) modifiers |= 0x0002;
     if (e.shiftKey) modifiers |= 0x0004;
-    if (e.getModifierState('Meta')) modifiers |= 0x0008;
+    if (e.metaKey || e.getModifierState('Meta')) modifiers |= 0x0008;
 
     checkAndApplyVoiceHotkey(singleVk, modifiers);
   };
@@ -492,7 +505,7 @@ const HotkeySettingsPage: React.FC<Props> = ({ config, updateConfig }) => {
                   onBlur={() => { setIsRecordingVoice(false); resetVoiceRecordingState(); }}
                 >{voiceRecordingPreview || t.hotkey_press_new}</div>
               )}
-              <span className="hotkey-key-hint">{t.hotkey_click_to_change}</span>
+              <span className="hotkey-key-hint">{isMacPlatform() ? t.hotkey_click_to_change_mac : t.hotkey_click_to_change}</span>
             </div>
           </div>
 
@@ -545,7 +558,7 @@ const HotkeySettingsPage: React.FC<Props> = ({ config, updateConfig }) => {
                   onBlur={() => { setIsRecordingTranslation(false); resetTranslationRecordingState(); }}
                 >{t.hotkey_press_translation}</div>
               )}
-              <span className="hotkey-key-hint">{t.hotkey_set_translation}</span>
+              <span className="hotkey-key-hint">{isMacPlatform() ? t.hotkey_set_translation_mac : t.hotkey_set_translation}</span>
             </div>
             {translation.enabled && translation.vk_code === 0 && (
               <div style={{ color: 'var(--status-warning)', fontSize: '13px', marginTop: '8px' }}>{t.hotkey_set_first}</div>

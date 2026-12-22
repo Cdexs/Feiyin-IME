@@ -231,18 +231,14 @@ struct OverlayRequest {
 // Needed because EditRequested sets cancel_signal; worker then emits PipelineEvent::Cancelled, which would
 // otherwise immediately destroy the EDIT control we just created. Guard is paired with the overlay-side
 // StreamingEditing guard in the Hide handler.
-#[cfg(target_os = "windows")]
 static OVERLAY_EDITING: AtomicBool = AtomicBool::new(false);
 // SC-LLM-485：录音 / 识别处理中（托盘 Recording | Processing）。此时浮层正被会话占用，
 // 快捷方式的「已启用 / 已关闭」提示先挂起，会话结束（回 Idle）后再弹，免得打断录音窗 / 被其自动关闭计时误关。
-#[cfg(target_os = "windows")]
 static SESSION_BUSY: AtomicBool = AtomicBool::new(false);
 // SC-LLM-485：会话中按快捷方式时挂起的提示（文案, 是否错误样式）；只留最后一次。
-#[cfg(target_os = "windows")]
 static PENDING_SHORTCUT_INFO: Mutex<Option<(String, bool)>> = Mutex::new(None);
 // OVERLAY-043: latch that prevents late StreamingText events from reverting the overlay back to Recording
 // after the user has released the hotkey. Reset on each RecordingStarted.
-#[cfg(target_os = "windows")]
 static STREAMING_STOPPED: AtomicBool = AtomicBool::new(false);
 // OVERLAY-075: session generation counter for streaming text isolation. Bumped on every
 // new recording session (worker Start, :4155 area); each session's ASR callback closure
@@ -7435,28 +7431,7 @@ fn process_controller_events(
                 // edited text) in a detached thread.
                 // FLASH-P3-A：331「本地实时档用编辑入口快照」的分支随本地引擎删除 ⇒ 基准恒为镜像（在线档原行为）。
                 let original_text = last_streaming_text.lock().ok().and_then(|m| m.clone());
-                if let Some(original) = original_text {
-                    let runtime_config = Arc::clone(runtime_config);
-                    let edited = text.clone();
-                    thread::spawn(move || {
-                        let cfg = clone_runtime_config(&runtime_config);
-                        let auto_learn_threshold = cfg.auto_learn_threshold.max(1);
-                        let is_feiyin = transcription::AsrModel::from_config(&cfg.audio.asr_model)
-                            == transcription::AsrModel::FeiyinServer;
-                        match wordbook::Wordbook::open().and_then(|wb| {
-                            wb.learn_correction(&original, &edited, auto_learn_threshold)
-                        }) {
-                            Ok(()) => {
-                                if is_feiyin {
-                                    sync_feiyin_wordbook_if_pending();
-                                }
-                            }
-                            Err(e) => {
-                                log::debug!("Overlay auto-learning skipped: {}", e);
-                            }
-                        }
-                    });
-                }
+                spawn_auto_learning_task(runtime_config, original_text, text.clone());
                 // OVERLAY-054-A: 编辑提交时，先把 overlay 的 NOACTIVATE 恢复、销毁 EDIT 控件并隐藏
                 // 窗口，再把焦点还给原目标窗口，确认焦点真正到达后再注入文本。
                 overlay_handle.send(OverlayCommand::RestoreAndHide);
@@ -7557,7 +7532,6 @@ fn process_controller_events(
 }
 
 /// SC-LLM-485：浮层是否正被会话占用（录音 / 识别处理中 / 编辑态）。
-#[cfg(target_os = "windows")]
 fn shortcut_overlay_busy(is_recording: &AtomicBool) -> bool {
     is_recording.load(Ordering::Acquire)
         || SESSION_BUSY.load(Ordering::Acquire)
@@ -7605,7 +7579,6 @@ fn handle_shortcut_event(
 
 /// 快捷方式结果 → 提示窗文案（三语 i18n）。纯函数，可单测。
 /// SC-SCRIPT-489：中文输出提示切换后的结果（「中文输出已切换为简体 / 繁体」）。
-#[cfg(target_os = "windows")]
 fn shortcut_info_text(
     action: config::ShortcutAction,
     outcome: config::ShortcutOutcome,
@@ -7649,6 +7622,85 @@ fn show_shortcut_info(
         auto_close_ms: if is_error { 2500 } else { 1500 },
         target_hwnd: 0,
     }));
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn spawn_auto_learning_task(
+    runtime_config: &Arc<RwLock<AppConfig>>,
+    original_text: Option<String>,
+    edited: String,
+) {
+    let Some(original) = original_text else {
+        return;
+    };
+    let runtime_config = Arc::clone(runtime_config);
+    thread::spawn(move || {
+        let cfg = clone_runtime_config(&runtime_config);
+        let auto_learn_threshold = cfg.auto_learn_threshold.max(1);
+        let is_feiyin = transcription::AsrModel::from_config(&cfg.audio.asr_model)
+            == transcription::AsrModel::FeiyinServer;
+        match wordbook::Wordbook::open().and_then(|wb| {
+            wb.learn_correction(&original, &edited, auto_learn_threshold)
+        }) {
+            Ok(()) => {
+                if is_feiyin {
+                    sync_feiyin_wordbook_if_pending();
+                }
+            }
+            Err(e) => {
+                log::debug!("Overlay auto-learning skipped: {}", e);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn show_shortcut_info_macos(message: String, is_error: bool) {
+    if is_error {
+        platform::request_overlay(platform::OverlayRequest::ShowError {
+            message,
+            auto_close_ms: 2500,
+        });
+    } else {
+        platform::request_overlay(platform::OverlayRequest::ShowInfo {
+            message,
+            auto_close_ms: 1500,
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handle_shortcut_event_macos(
+    action: config::ShortcutAction,
+    runtime_config: &Arc<RwLock<AppConfig>>,
+    is_recording: &AtomicBool,
+) {
+    let (outcome, ui_language, save_result) = {
+        let mut cfg = match runtime_config.write() {
+            Ok(cfg) => cfg,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let outcome = cfg.apply_shortcut(action);
+        let save_result = if outcome == config::ShortcutOutcome::Blocked {
+            Ok(())
+        } else {
+            cfg.save()
+        };
+        (outcome, cfg.ui_language, save_result)
+    };
+    log::info!("[SC-485] macOS shortcut {:?} -> {:?}", action, outcome);
+    if let Err(e) = save_result {
+        log::warn!("[SC-485] macOS failed to persist shortcut toggle: {}", e);
+    }
+    let message = shortcut_info_text(action, outcome, ui_language).to_string();
+    let is_error = outcome == config::ShortcutOutcome::Blocked;
+    if shortcut_overlay_busy(is_recording) {
+        if let Ok(mut pending) = PENDING_SHORTCUT_INFO.lock() {
+            *pending = Some((message, is_error));
+        }
+    } else {
+        show_shortcut_info_macos(message, is_error);
+    }
 }
 /// Set or cancel auto-start on boot (via Windows registry)
 #[cfg(target_os = "windows")]
@@ -8547,6 +8599,9 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
         Arc::clone(&cancel_signal),
         clone_runtime_config(&runtime_config).ui_language,
     );
+    let (overlay_ui_tx, overlay_ui_rx) =
+        crossbeam_channel::unbounded::<platform::MacOverlayUiEvent>();
+    platform::init_overlay_events(overlay_ui_tx);
 
     // MACOS-P4-TRAY-001: status bar tray (NSStatusItem) + menu.
     // 必须在 create_controller_window（NSApplication finishLaunching）之后建——
@@ -8579,21 +8634,19 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
         let _ = version_check::check_and_cache();
     });
 
-    // 逻辑线程：处理 hotkey 事件 + 消费 pipeline_event_rx。
-    // 镜像 Windows process_controller_events 对 HotkeyEvent::Start/Stop/CancelStop 的处理。
-    // 独立持有 hotkey_rx 的克隆（crossbeam Receiver 可 Clone），与 listener 本身解耦，
-    // listener 留在本函数作用域供 shutdown/join。
+    // 逻辑线程：处理 hotkey 事件 + 消费 overlay UI 交互与 pipeline_event_rx。
     let logic_runtime_config = Arc::clone(&runtime_config);
     let logic_worker_tx = worker_tx.clone();
     let logic_stop_recording = Arc::clone(&stop_recording_signal);
     let logic_cancel_signal = Arc::clone(&cancel_signal);
     let logic_is_recording = Arc::clone(&is_recording);
+    let logic_last_streaming_text: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let logic_active_target_window = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let logic_hotkey_rx = hotkey_listener.rx().clone();
     let logic_tray_cmd_rx = tray_cmd_rx.clone();
+    let logic_overlay_ui_rx = overlay_ui_rx.clone();
     let logic_handle = thread::spawn(move || {
         loop {
-            // 退出判据：worker_tx 已 drop（主线程在 shutdown 时 drop）→ send 失败即退出。
-            // 用非阻塞轮询避免阻塞主线程 shutdown。
             crossbeam_channel::select! {
                 recv(logic_hotkey_rx) -> event => {
                     match event {
@@ -8604,10 +8657,27 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
                             &logic_cancel_signal,
                             &logic_is_recording,
                             &logic_runtime_config,
+                            &logic_last_streaming_text,
+                            &logic_active_target_window,
                         ),
                         Err(crossbeam_channel::RecvError) => {
                             log::info!("macOS logic thread: hotkey_rx disconnected, exiting");
                             break;
+                        }
+                    }
+                }
+                recv(logic_overlay_ui_rx) -> ui_ev => {
+                    match ui_ev {
+                        Ok(ev) => handle_overlay_ui_event_macos(
+                            ev,
+                            &logic_stop_recording,
+                            &logic_cancel_signal,
+                            &logic_runtime_config,
+                            &logic_last_streaming_text,
+                            &logic_active_target_window,
+                        ),
+                        Err(crossbeam_channel::RecvError) => {
+                            log::info!("macOS logic thread: overlay_ui_rx disconnected");
                         }
                     }
                 }
@@ -8640,12 +8710,19 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
                 }
                 default(std::time::Duration::from_millis(50)) => {}
             }
-            // 消费 pipeline 事件（本轮仅打日志，FocusLost 复制剪贴板）
             let logic_cfg = clone_runtime_config(&logic_runtime_config);
             let logic_ui_language = logic_cfg.ui_language;
-            // FLASH-P3-A：UI-REC-472「本地实时模型加载中不弹录音窗」门随本地引擎删除。
             while let Ok(event) = pipeline_event_rx.try_recv() {
-                handle_pipeline_event(&event, logic_ui_language);
+                handle_pipeline_event(&event, logic_ui_language, &logic_last_streaming_text);
+            }
+            if !shortcut_overlay_busy(&logic_is_recording) {
+                let pending = PENDING_SHORTCUT_INFO
+                    .lock()
+                    .map(|mut p| p.take())
+                    .unwrap_or(None);
+                if let Some((message, is_error)) = pending {
+                    show_shortcut_info_macos(message, is_error);
+                }
             }
         }
         log::info!("macOS logic thread exiting");
@@ -8683,15 +8760,17 @@ fn run_controller_macos(runtime_config: Arc<RwLock<AppConfig>>) -> Result<()> {
 }
 
 /// MACOS-P4-NEUTRAL-002: macOS 侧 hotkey 事件处理。
-/// 镜像 Windows process_controller_events 对 HotkeyEvent::Start/Stop/CancelStop 的处理逻辑。
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn handle_hotkey_event(
     event: platform::HotkeyEvent,
     worker_tx: &crossbeam_channel::Sender<WorkerCommand>,
     stop_recording_signal: &Arc<AtomicBool>,
     cancel_signal: &Arc<AtomicBool>,
     is_recording: &Arc<AtomicBool>,
-    _runtime_config: &Arc<RwLock<AppConfig>>,
+    runtime_config: &Arc<RwLock<AppConfig>>,
+    last_streaming_text: &Arc<Mutex<Option<String>>>,
+    active_target_window: &Arc<std::sync::atomic::AtomicUsize>,
 ) {
     match event {
         platform::HotkeyEvent::Start { translate } => {
@@ -8700,14 +8779,26 @@ fn handle_hotkey_event(
                 translate.load(Ordering::Acquire)
             );
             if is_recording.load(Ordering::Acquire) {
-                // 已在录音 → 停止（PTT 释放）
+                // 已在录音 → 停止（PTT 释放或二次 Toggle）
                 stop_recording_signal.store(true, Ordering::Release);
+                STREAMING_STOPPED.store(true, Ordering::Release);
+                platform::set_recording_active(false);
             } else {
                 // 开始录音
                 cancel_signal.store(false, Ordering::Release);
                 stop_recording_signal.store(false, Ordering::Release);
-                // NEUTRAL-001 降级：foreground_window_id() 返回 0 → focus_lost 恒 false。
+                OVERLAY_EDITING.store(false, Ordering::Release);
+                STREAMING_STOPPED.store(false, Ordering::Release);
+                SESSION_BUSY.store(true, Ordering::Release);
+                platform::set_recording_active(true);
+                if let Ok(mut m) = last_streaming_text.lock() {
+                    *m = None;
+                }
                 let target_hwnd = platform::foreground_window_id();
+                active_target_window.store(target_hwnd, Ordering::Release);
+                let ui_language = clone_runtime_config(runtime_config).ui_language;
+                platform::request_overlay(platform::OverlayRequest::ShowStreamingIdle);
+                platform::request_tray_state(TrayState::Recording, ui_language);
                 let _ = worker_tx.send(WorkerCommand::Start(StartCmd {
                     target_hwnd,
                     translate,
@@ -8721,28 +8812,156 @@ fn handle_hotkey_event(
         platform::HotkeyEvent::Stop => {
             log::info!("macOS controller received hotkey stop");
             stop_recording_signal.store(true, Ordering::Release);
+            STREAMING_STOPPED.store(true, Ordering::Release);
+            OVERLAY_EDITING.store(false, Ordering::Release);
+            platform::set_recording_active(false);
         }
         platform::HotkeyEvent::CancelStop => {
-            log::info!("macOS controller received hotkey cancel-stop (PTT held < 300ms)");
+            log::info!("macOS controller received hotkey cancel-stop (PTT < 300ms / Esc)");
             cancel_signal.store(true, Ordering::Release);
             stop_recording_signal.store(true, Ordering::Release);
+            STREAMING_STOPPED.store(true, Ordering::Release);
+            OVERLAY_EDITING.store(false, Ordering::Release);
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::notify_translate_poll_stop();
+            platform::set_recording_active(false);
+            let ui_language = clone_runtime_config(runtime_config).ui_language;
+            platform::request_overlay(platform::OverlayRequest::RestoreAndHide);
+            platform::request_tray_state(TrayState::Idle, ui_language);
+        }
+        platform::HotkeyEvent::Shortcut(action) => {
+            handle_shortcut_event_macos(action, runtime_config, is_recording);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handle_overlay_ui_event_macos(
+    event: platform::MacOverlayUiEvent,
+    stop_recording_signal: &Arc<AtomicBool>,
+    cancel_signal: &Arc<AtomicBool>,
+    runtime_config: &Arc<RwLock<AppConfig>>,
+    last_streaming_text: &Arc<Mutex<Option<String>>>,
+    active_target_window: &Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let ui_language = clone_runtime_config(runtime_config).ui_language;
+    match event {
+        platform::MacOverlayUiEvent::CancelRequested => {
+            log::debug!(
+                "macOS controller: CancelRequested (editing was {}), restoring & hiding",
+                OVERLAY_EDITING.load(Ordering::Acquire)
+            );
+            cancel_signal.store(true, Ordering::Relaxed);
+            stop_recording_signal.store(true, Ordering::Relaxed);
+            OVERLAY_EDITING.store(false, Ordering::Release);
+            STREAMING_STOPPED.store(true, Ordering::Release);
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
+            platform::notify_translate_poll_stop();
+            platform::request_overlay(platform::OverlayRequest::RestoreAndHide);
+            platform::request_tray_state(TrayState::Idle, ui_language);
+        }
+        platform::MacOverlayUiEvent::PreviewCopied => {
+            platform::request_overlay(platform::OverlayRequest::Hide);
+        }
+        platform::MacOverlayUiEvent::EditRequested => {
+            OVERLAY_EDITING.store(true, Ordering::Release);
+            cancel_signal.store(true, Ordering::Relaxed);
+            stop_recording_signal.store(true, Ordering::Relaxed);
+            STREAMING_STOPPED.store(true, Ordering::Release);
+            SESSION_BUSY.store(true, Ordering::Release);
+            platform::set_recording_active(false);
+            platform::notify_translate_poll_stop();
+            let text = last_streaming_text
+                .lock()
+                .ok()
+                .and_then(|m| m.clone())
+                .unwrap_or_default();
+            let target_window = active_target_window.load(Ordering::Acquire);
+            platform::request_overlay(platform::OverlayRequest::EnterEditing {
+                text,
+                target_window,
+            });
+        }
+        platform::MacOverlayUiEvent::SubmitRequested {
+            text,
+            target_window,
+        } => {
+            OVERLAY_EDITING.store(false, Ordering::Release);
+            STREAMING_STOPPED.store(true, Ordering::Release);
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
+            platform::notify_translate_poll_stop();
+
+            let original_text = last_streaming_text.lock().ok().and_then(|m| m.clone());
+            spawn_auto_learning_task(runtime_config, original_text, text.clone());
+
+            platform::request_overlay(platform::OverlayRequest::RestoreAndHide);
+            platform::request_tray_state(TrayState::Idle, ui_language);
+
+            let cfg = clone_runtime_config(runtime_config);
+            let text_to_inject = if cfg.punctuation.strip_trailing {
+                punctuation::strip_trailing_punctuation(&text)
+            } else {
+                text
+            };
+            if text_to_inject.is_empty() {
+                return;
+            }
+            let use_clipboard = cfg.injection.use_clipboard;
+            let clipboard_delay_ms = cfg.injection.clipboard_delay_ms;
+            thread::spawn(move || {
+                let wait_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(60);
+                while platform::is_overlay_editing_active()
+                    && std::time::Instant::now() < wait_deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+
+                let mut fallback = false;
+                if target_window != 0 {
+                    if platform::restore_window_focus(target_window) {
+                        if let Err(e) = platform::inject_text(
+                            &text_to_inject,
+                            use_clipboard,
+                            clipboard_delay_ms,
+                        ) {
+                            log::error!(
+                                "macOS StreamingEditing: inject_text failed after focus restore: {}",
+                                e
+                            );
+                            fallback = true;
+                        }
+                    } else {
+                        log::warn!(
+                            "macOS StreamingEditing: restore_window_focus({}) failed",
+                            target_window
+                        );
+                        fallback = true;
+                    }
+                } else {
+                    fallback = true;
+                }
+
+                if fallback {
+                    let _ = platform::copy_text_to_clipboard(&text_to_inject);
+                    platform::request_overlay(platform::OverlayRequest::ShowPreview(
+                        text_to_inject,
+                    ));
+                }
+            });
         }
     }
 }
 
 /// OVERLAY-WIRE-002: PipelineEvent → 录音浮层指令的纯映射（无副作用，供单测锁死真值表）。
-/// OVERLAY-002: 三态浮层映射 —— RecordingStarted → Show；Processing → ShowProcessing(文案)；
-/// Error / FormatFailed → ShowError{文案, auto_close_ms}（Error 2000ms / FormatFailed 2500ms）；
-/// 其余 → Hide。
-/// OVERLAY-003: FocusLost(text) → ShowPreview(text)（失焦返显浮层，不自动关闭）。
-/// 🔴 穷举 match 禁止 `_ => Hide` 通配符：将来 PipelineEvent 新增变体时编译器强制作者做决定，
-/// 而非静默落进 Hide（本批次一路踩过来的同一类病：局部规则不声明适用边界）。
 #[cfg(target_os = "macos")]
 fn overlay_request_for_event(event: &PipelineEvent) -> platform::OverlayRequest {
     match event {
-        PipelineEvent::RecordingStarted | PipelineEvent::StreamingIdle => {
-            platform::OverlayRequest::Show
-        }
+        PipelineEvent::RecordingStarted => platform::OverlayRequest::Show,
+        PipelineEvent::StreamingIdle => platform::OverlayRequest::ShowStreamingIdle,
         PipelineEvent::Processing(message) => {
             platform::OverlayRequest::ShowProcessing(message.clone())
         }
@@ -8751,100 +8970,158 @@ fn overlay_request_for_event(event: &PipelineEvent) -> platform::OverlayRequest 
             auto_close_ms: 2000,
         },
         PipelineEvent::FormatFailed => platform::OverlayRequest::ShowError {
-            message: String::new(), // 文案由 handle_pipeline_event 按 ui_language 补齐
+            message: String::new(),
             auto_close_ms: 2500,
         },
-        // BUG-119: macOS 侧无 Info 视觉样式（三态浮层），暂与 FormatFailed 同路走
-        // ShowError 提示窗承载 i18n no_speech_hint —— 显示形态的升级留给 macOS
-        // overlay 批（见 docs/MACOS-HANDOFF.md），「没说话不弹错误」语义本单已达成。
-        PipelineEvent::NoSpeech => platform::OverlayRequest::ShowError {
-            message: String::new(), // 文案由 handle_pipeline_event 按 ui_language 补齐
+        PipelineEvent::NoSpeech => platform::OverlayRequest::ShowInfo {
+            message: String::new(),
             auto_close_ms: 2500,
         },
         PipelineEvent::FocusLost(text) => platform::OverlayRequest::ShowPreview(text.clone()),
-        PipelineEvent::StreamingText(_, _, _, _) => platform::OverlayRequest::Show, // macOS 侧流式文本暂不渲染
+        PipelineEvent::StreamingText(_, text, _, tentative) => {
+            platform::OverlayRequest::ShowStreamingText {
+                text: text.clone(),
+                tentative_tail: *tentative,
+            }
+        }
         PipelineEvent::Done | PipelineEvent::Cancelled => platform::OverlayRequest::Hide,
     }
 }
 
 /// MACOS-P4-NEUTRAL-002: macOS 侧 PipelineEvent 消费。
-/// TRAY-001: 同步更新托盘状态（经 request_tray_state → 主线程 timer 应用）。
-/// OVERLAY-WIRE-001/002: 同步驱动录音浮层（经 request_overlay → 主线程 timer 应用）。
-/// OVERLAY-002 三态：RecordingStarted → Show；Processing → ShowProcessing；
-/// Error/FormatFailed → ShowError（Error 2000ms / FormatFailed 2500ms 自动关闭）。
-/// OVERLAY-003：FocusLost → ShowPreview（失焦返显浮层，不自动关闭）；Done/Cancelled → Hide。
-/// overlay 指令由纯函数 `overlay_request_for_event` 统一计算（可单测锁死真值表）；
-/// FormatFailed / NoSpeech / Error 的文案在调用侧按 ui_language 补齐（Error 经 convert_to_friendly_error）。
 #[cfg(target_os = "macos")]
-fn handle_pipeline_event(event: &PipelineEvent, ui_language: config::UiLanguage) {
-    // OVERLAY-002: FormatFailed 的展示文案依赖 ui_language，纯函数拿不到，这里补齐后发请求。
-    // 其余事件直接用纯函数的映射结果（overlay_request_for_event 是唯一决策源）。
-    let req = match event {
-        // 10-14 i18n 收口：内部错误串不原文上屏，与 Windows 同走 convert_to_friendly_error。
-        PipelineEvent::Error(message) => platform::OverlayRequest::ShowError {
-            message: convert_to_friendly_error(message, ui_language),
-            auto_close_ms: 2000,
-        },
-        PipelineEvent::FormatFailed => platform::OverlayRequest::ShowError {
-            message: i18n::get(ui_language).format_failed_hint.to_string(),
-            auto_close_ms: 2500,
-        },
-        PipelineEvent::NoSpeech => platform::OverlayRequest::ShowError {
-            message: i18n::get(ui_language).no_speech_hint.to_string(),
-            auto_close_ms: 2500,
-        },
-        _ => overlay_request_for_event(event),
-    };
-    platform::request_overlay(req);
+fn handle_pipeline_event(
+    event: &PipelineEvent,
+    ui_language: config::UiLanguage,
+    last_streaming_text: &Arc<Mutex<Option<String>>>,
+) {
     match event {
         PipelineEvent::RecordingStarted => {
             log::info!("macOS pipeline: RecordingStarted");
+            OVERLAY_EDITING.store(false, Ordering::Release);
+            STREAMING_STOPPED.store(false, Ordering::Release);
+            SESSION_BUSY.store(true, Ordering::Release);
+            if let Ok(mut m) = last_streaming_text.lock() {
+                *m = None;
+            }
+            platform::set_recording_active(true);
             platform::request_tray_state(TrayState::Recording, ui_language);
+            platform::request_overlay(platform::OverlayRequest::Show);
         }
         PipelineEvent::StreamingIdle => {
             log::debug!("macOS pipeline: StreamingIdle");
+            SESSION_BUSY.store(true, Ordering::Release);
+            platform::set_recording_active(true);
             platform::request_tray_state(TrayState::Recording, ui_language);
+            platform::request_overlay(platform::OverlayRequest::ShowStreamingIdle);
         }
         PipelineEvent::Processing(msg) => {
+            if OVERLAY_EDITING.load(Ordering::Acquire) {
+                log::info!("macOS pipeline: Processing suppressed while editing");
+                return;
+            }
             log::info!("macOS pipeline: Processing({})", msg);
+            SESSION_BUSY.store(true, Ordering::Release);
+            platform::set_recording_active(false);
             platform::request_tray_state(TrayState::Processing, ui_language);
+            platform::request_overlay(platform::OverlayRequest::ShowProcessing(msg.clone()));
         }
         PipelineEvent::Done => {
+            platform::notify_translate_poll_stop();
+            if OVERLAY_EDITING.load(Ordering::Acquire) {
+                log::info!("macOS pipeline: suppressing Done → Idle/Hide while editing");
+                return;
+            }
             log::info!("macOS pipeline: Done (text injected)");
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
             platform::request_tray_state(TrayState::Idle, ui_language);
+            platform::request_overlay(platform::OverlayRequest::Hide);
         }
         PipelineEvent::Cancelled => {
+            platform::notify_translate_poll_stop();
+            if OVERLAY_EDITING.load(Ordering::Acquire) {
+                log::info!("macOS pipeline: suppressing Cancelled → Idle/Hide while editing");
+                return;
+            }
             log::info!("macOS pipeline: Cancelled");
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
             platform::request_tray_state(TrayState::Idle, ui_language);
+            platform::request_overlay(platform::OverlayRequest::Hide);
         }
         PipelineEvent::FocusLost(text) => {
-            // OVERLAY-003: FocusLost 现在真实可达（SCENE-002 让 foreground_window_id 返回真值）。
-            // 预览浮层已展示文本；剪贴板兜底保留 —— 用户没点复制就关掉浮层时的最后防丢词保险。
+            OVERLAY_EDITING.store(false, Ordering::Release);
             log::warn!(
                 "macOS pipeline: FocusLost (复制到剪贴板兜底 + 预览浮层展示): {}",
                 text
             );
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
+            platform::notify_translate_poll_stop();
             platform::request_tray_state(TrayState::Idle, ui_language);
             if let Err(e) = platform::copy_text_to_clipboard(text) {
                 log::error!("macOS FocusLost: copy_text_to_clipboard failed: {}", e);
             }
+            platform::request_overlay(platform::OverlayRequest::ShowPreview(text.clone()));
         }
         PipelineEvent::Error(msg) => {
+            OVERLAY_EDITING.store(false, Ordering::Release);
             log::error!("macOS pipeline: Error({})", msg);
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
+            platform::notify_translate_poll_stop();
             platform::request_tray_state(TrayState::Error, ui_language);
+            platform::request_overlay(platform::OverlayRequest::ShowError {
+                message: convert_to_friendly_error(msg, ui_language),
+                auto_close_ms: 2000,
+            });
         }
         PipelineEvent::FormatFailed => {
+            OVERLAY_EDITING.store(false, Ordering::Release);
             log::warn!("macOS pipeline: FormatFailed (LLM 格式化失败，原文已注入兜底)");
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
+            platform::notify_translate_poll_stop();
             platform::request_tray_state(TrayState::Idle, ui_language);
+            platform::request_overlay(platform::OverlayRequest::ShowError {
+                message: i18n::get(ui_language).format_failed_hint.to_string(),
+                auto_close_ms: 2500,
+            });
         }
-        // BUG-119: macOS 侧「没说话」→ 信息提示（当前复用 ShowError 承载，见上）
         PipelineEvent::NoSpeech => {
+            OVERLAY_EDITING.store(false, Ordering::Release);
             log::info!("macOS pipeline: NoSpeech (信息提示：请说话哦..)");
+            SESSION_BUSY.store(false, Ordering::Release);
+            platform::set_recording_active(false);
+            platform::notify_translate_poll_stop();
             platform::request_tray_state(TrayState::Idle, ui_language);
+            platform::request_overlay(platform::OverlayRequest::ShowInfo {
+                message: i18n::get(ui_language).no_speech_hint.to_string(),
+                auto_close_ms: 2500,
+            });
         }
-        PipelineEvent::StreamingText(_, text, _, _) => {
-            // ASR-038-B: macOS 侧流式文本暂不渲染（C-overlay 批后续实现）
-            log::debug!("macOS pipeline: StreamingText ({} chars)", text.len());
+        PipelineEvent::StreamingText(gen, text, _words, tentative) => {
+            let current_gen = STREAMING_GENERATION.load(Ordering::Acquire);
+            if *gen != current_gen {
+                log::debug!(
+                    "macOS OVERLAY-075: dropping StreamingText from stale session (gen {} != current {})",
+                    gen,
+                    current_gen
+                );
+                return;
+            }
+            if let Ok(mut mirror) = last_streaming_text.lock() {
+                *mirror = Some(text.clone());
+            }
+            if STREAMING_STOPPED.load(Ordering::Acquire) || OVERLAY_EDITING.load(Ordering::Acquire)
+            {
+                return;
+            }
+            platform::request_overlay(platform::OverlayRequest::ShowStreamingText {
+                text: text.clone(),
+                tentative_tail: *tentative,
+            });
         }
     }
 }
@@ -11260,21 +11537,32 @@ mod overlay_wire_tests {
             "Cancelled 必须映射为 Hide"
         );
 
-        // ASR-038-B: StreamingText → Show（macOS 侧流式文本暂不渲染，只维持 overlay 可见）
+        // Stage 2B: StreamingIdle / StreamingText / NoSpeech 真值表
         assert_eq!(
             overlay_request_for_event(&PipelineEvent::StreamingIdle),
-            OverlayRequest::Show,
-            "StreamingIdle 必须映射为 Show"
+            OverlayRequest::ShowStreamingIdle,
+            "StreamingIdle 必须映射为 ShowStreamingIdle"
+        );
+        assert_eq!(
+            overlay_request_for_event(&PipelineEvent::NoSpeech),
+            OverlayRequest::ShowInfo {
+                message: String::new(),
+                auto_close_ms: 2500,
+            },
+            "NoSpeech 必须映射为 ShowInfo{{空文案, auto_close_ms:2500}}"
         );
         assert_eq!(
             overlay_request_for_event(&PipelineEvent::StreamingText(
                 0,
                 "测试文本".to_string(),
                 Vec::new(),
-                0
+                2
             )),
-            OverlayRequest::Show,
-            "StreamingText 必须映射为 Show（macOS 侧暂不渲染流式文本）"
+            OverlayRequest::ShowStreamingText {
+                text: "测试文本".to_string(),
+                tentative_tail: 2,
+            },
+            "StreamingText 必须映射为 ShowStreamingText 且携带文本与 tentative_tail"
         );
     }
 }
@@ -14729,7 +15017,7 @@ mod friendly_error_i18n_tests {
 // =====================================================================
 // SC-SCRIPT-489 / UI-RENAME-487：快捷方式提示窗文案（三语）。
 // =====================================================================
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod sc489_tests {
     use super::shortcut_info_text;
     use crate::config::{ChineseScript, ShortcutAction as A, ShortcutOutcome as O, UiLanguage};

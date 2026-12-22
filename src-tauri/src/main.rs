@@ -80,11 +80,33 @@ fn check_hotkey_available(vk_code: u32, modifiers: u32) -> bool {
     }
 }
 
+/// 检查给定组合是否与 macOS 系统高冲突快捷键撞车（纯函数，单键一概放行）。
+fn is_macos_hotkey_available(vk_code: u32, modifiers: u32) -> bool {
+    if modifiers == 0 {
+        return true;
+    }
+    match (modifiers, vk_code) {
+        // Cmd+Space (Spotlight), Cmd+Tab, Cmd+`, Cmd+Q/W/H/M
+        (0x0008, 0x20 | 0x09 | 0xC0 | 0x51 | 0x57 | 0x48 | 0x4D) => false,
+        // Cmd+Shift+3/4/5 (Screenshot)
+        (0x000C, 0x33 | 0x34 | 0x35) => false,
+        // Ctrl+Space (Input source)
+        (0x0002, 0x20) => false,
+        // Ctrl+Cmd+Q (Lock screen) / Ctrl+Cmd+F (Fullscreen)
+        (0x000A, 0x51 | 0x46) => false,
+        _ => true,
+    }
+}
+
 #[tauri::command]
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn check_hotkey_available(vk_code: u32, modifiers: u32) -> bool {
+    is_macos_hotkey_available(vk_code, modifiers)
+}
+
+#[tauri::command]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn check_hotkey_available(_vk_code: u32, _modifiers: u32) -> bool {
-    // TODO(macOS team): replace with a real CGEventTap-based availability check if needed.
-    // Returning true keeps the UI from blocking valid keys on non-Windows platforms.
     true
 }
 
@@ -249,3 +271,28 @@ fn main() {
         }
     });
 }
+
+#[cfg(test)]
+mod macos_hotkey_avail_tests {
+    use super::is_macos_hotkey_available;
+
+    #[test]
+    fn single_keys_and_non_reserved_combos_are_available() {
+        assert!(is_macos_hotkey_available(0x78, 0)); // F9
+        assert!(is_macos_hotkey_available(0x5B, 0)); // Left Command
+        assert!(is_macos_hotkey_available(0x5C, 0)); // Right Command
+        assert!(is_macos_hotkey_available(0xA3, 0)); // Right Ctrl
+        assert!(is_macos_hotkey_available(0x4A, 0x0008)); // Cmd+J
+        assert!(is_macos_hotkey_available(0x4D, 0x0001)); // Option+M
+    }
+
+    #[test]
+    fn reserved_macos_system_combos_report_conflict() {
+        assert!(!is_macos_hotkey_available(0x20, 0x0008)); // Cmd+Space Spotlight
+        assert!(!is_macos_hotkey_available(0x51, 0x0008)); // Cmd+Q
+        assert!(!is_macos_hotkey_available(0x09, 0x0008)); // Cmd+Tab
+        assert!(!is_macos_hotkey_available(0x34, 0x000C)); // Cmd+Shift+4
+        assert!(!is_macos_hotkey_available(0x20, 0x0002)); // Ctrl+Space
+    }
+}
+

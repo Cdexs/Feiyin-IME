@@ -313,6 +313,54 @@ fn window_title_of_pid(pid: pid_t) -> String {
     }
 }
 
+/// 将输入焦点还给录音开始时捕获的目标窗口（StreamingEditing 提交前使用）。
+///
+/// 通过 `CGWindowID → owner pid` + `NSRunningApplication::activateWithOptions:` 激活原属主应用，
+/// 并最多等待 250ms 确认其成为前台应用；`id == 0` / 无属主 / 激活失败一律返回 `false`，
+/// 供调用方安全降级为剪贴板 + `ShowPreview`。
+pub fn restore_window_focus(id: crate::platform::WindowId) -> bool {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{msg_send, msg_send_id};
+
+    if id == 0 || id > u32::MAX as usize {
+        return false;
+    }
+    let Some(target_pid) = window_id_to_owner_pid(id as CGWindowID) else {
+        return false;
+    };
+    if target_pid <= 0 {
+        return false;
+    }
+    if frontmost_application_pid() == Some(target_pid) {
+        return true;
+    }
+
+    let activated: bool = unsafe {
+        let Some(cls) = AnyClass::get("NSRunningApplication") else {
+            return false;
+        };
+        let app: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send_id![cls, runningApplicationWithProcessIdentifier: target_pid];
+        let Some(app) = app else {
+            return false;
+        };
+        // NSApplicationActivateIgnoringOtherApps = 1 << 1 (2)
+        msg_send![&app, activateWithOptions: 2_usize]
+    };
+    if !activated {
+        return false;
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while std::time::Instant::now() < deadline {
+        if frontmost_application_pid() == Some(target_pid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    frontmost_application_pid() == Some(target_pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +403,11 @@ mod tests {
     #[test]
     fn empty_path_yields_empty_name() {
         assert_eq!("".rsplit('/').next(), Some(""));
+    }
+
+    #[test]
+    fn restore_window_focus_rejects_zero_and_out_of_range_ids() {
+        assert!(!restore_window_focus(0));
+        assert!(!restore_window_focus((u32::MAX as usize) + 1));
     }
 }

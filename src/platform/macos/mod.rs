@@ -25,7 +25,9 @@ use crate::config::AppConfig;
 
 use super::WindowId;
 
-pub use hotkey::{HotkeyEvent, HotkeyListener};
+pub use hotkey::{
+    notify_translate_poll_stop, set_recording_active, HotkeyEvent, HotkeyListener,
+};
 pub use injection::{copy_text_to_clipboard, inject_text};
 pub use tray::{
     build_tray, poll_pending_tray_states, request_tray_state, set_tray, shutdown_tray,
@@ -35,7 +37,10 @@ pub use tray::{
 // OVERLAY-WIRE-001: recording overlay (NSPanel + CGContext) — 跨线程请求通道。
 // request_overlay 任意线程可调；poll_pending_overlay 走 event_loop 内部路径，
 // 不在此导出（仿 tray 模式）。
-pub use overlay::{init_overlay_levels, request_overlay, shutdown_overlay, OverlayRequest};
+pub use overlay::{
+    init_overlay_events, init_overlay_levels, is_overlay_editing_active, request_overlay,
+    shutdown_overlay, MacOverlayUiEvent, OverlayRequest,
+};
 
 /// macOS auto-launch stubs (Phase 3)
 pub fn enable() -> Result<()> {
@@ -59,12 +64,10 @@ pub use event_loop::{
     run_message_loop_with_hotkey_listener,
 };
 
-/// Notify the controller that config has changed.
-///
-/// Wakes the main CFRunLoop so the next 15ms timer tick sees the new config.
-/// 与 Windows 侧 `notify_config_changed()` 形状一致（无入参、无返回）。
+/// Notify the controller and hotkey listener that config has changed.
 pub fn notify_config_changed() {
     event_loop::notify_config_changed();
+    hotkey::notify_config_changed();
 }
 
 /// Capture scene signals (process exe name + window title) from the foreground window.
@@ -72,7 +75,7 @@ pub fn notify_config_changed() {
 /// MACOS-P4-SCENE-001-CORE: 真实实现（stub → real）。委托给 `scene` 模块
 /// （AX `kAXFocusedApplicationAttribute` + `proc_pidpath` + AX title）。
 /// 失败降级返回 `None` → Unknown 场景，与 Windows 侧语义一致。
-pub use scene::{capture_scene_signals, capture_scene_signals_by_id};
+pub use scene::{capture_scene_signals, capture_scene_signals_by_id, restore_window_focus};
 
 /// MACOS-P4-NEUTRAL-001: 平台中立 by-id 版本，供 `run_pipeline_core` 调用。
 /// 已在 `scene::capture_scene_signals_by_id` 实现并 re-export（见上）。

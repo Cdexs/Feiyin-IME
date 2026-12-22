@@ -430,10 +430,10 @@ impl Default for PunctuationConfig {
 }
 
 /// SC-LLM-485 / SC-PUNCT-486（Gavin 10-14）：功能开关的全局快捷方式 =
-/// **分左右**的一个 Ctrl / Alt + 一个字母或数字（「功能键支持左右Ctrl、Alt键 + 字母/数字」）。
+/// **分左右**的一个 Ctrl / Alt / Command（macOS） + 一个字母或数字（「保留 右Ctrl+1/2/3 兼容并放开 Command」）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShortcutBinding {
-    /// 功能键 VK：`0xA2` 左Ctrl / `0xA3` 右Ctrl / `0xA4` 左Alt / `0xA5` 右Alt；0 = 未设置。
+    /// 功能键 VK：`0xA2` 左Ctrl / `0xA3` 右Ctrl / `0xA4` 左Alt(Option) / `0xA5` 右Alt(Option) / `0x5B` 左Command / `0x5C` 右Command；0 = 未设置。
     pub modifier: u32,
     /// 字母 `0x41..=0x5A` / 数字 `0x30..=0x39`；0 = 未设置。
     pub key: u32,
@@ -443,21 +443,23 @@ pub const VK_LCONTROL: u32 = 0xA2;
 pub const VK_RCONTROL: u32 = 0xA3;
 pub const VK_LMENU: u32 = 0xA4;
 pub const VK_RMENU: u32 = 0xA5;
+pub const VK_LWIN: u32 = 0x5B;
+pub const VK_RWIN: u32 = 0x5C;
 
 impl ShortcutBinding {
     pub const fn new(modifier: u32, key: u32) -> Self {
         Self { modifier, key }
     }
 
-    /// 功能键是左右 Ctrl / Alt 之一、主键是字母或数字 ⇒ 可用；否则视为未设置。
+    /// 功能键是左右 Ctrl / Alt / Command 之一、主键是字母或数字 ⇒ 可用；否则视为未设置。
     pub fn is_valid(&self) -> bool {
         matches!(
             self.modifier,
-            VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU
+            VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
         ) && matches!(self.key, 0x30..=0x39 | 0x41..=0x5A)
     }
 
-    /// 与热键冲突的原因（Gavin「要判断，当前用户设置的功能键（左右Ctrl、Alt键）是否已经设置为热键」）。
+    /// 与热键冲突的原因（Gavin「要判断，当前用户设置的功能键是否已经设置为热键」）。
     /// 冲突的快捷方式不生效：功能键被录音热键钩子吞掉、按了也只会开始录音。
     pub fn conflict_with(
         &self,
@@ -473,10 +475,11 @@ impl ShortcutBinding {
         if translation.enabled && translation.vk_code != 0 && translation.vk_code == self.modifier {
             return Some(ShortcutConflict::TranslationKey);
         }
-        let mod_flag = if self.modifier <= VK_RCONTROL {
-            0x0002
-        } else {
-            0x0001
+        let mod_flag = match self.modifier {
+            VK_LCONTROL | VK_RCONTROL => 0x0002,
+            VK_LMENU | VK_RMENU => 0x0001,
+            VK_LWIN | VK_RWIN => 0x0008,
+            _ => 0,
         };
         if hotkey.vk_code == self.key && hotkey.modifiers == mod_flag {
             return Some(ShortcutConflict::SameAsRecording);
@@ -2055,9 +2058,11 @@ mod sc485_tests {
     }
 
     #[test]
-    fn validity_requires_sided_ctrl_alt_plus_alnum() {
+    fn validity_requires_sided_ctrl_alt_or_command_plus_alnum() {
         assert!(RCTRL_1.is_valid());
         assert!(ShortcutBinding::new(VK_LMENU, 0x5A).is_valid());
+        assert!(ShortcutBinding::new(VK_LWIN, 0x31).is_valid());
+        assert!(ShortcutBinding::new(VK_RWIN, 0x41).is_valid());
         assert!(!ShortcutBinding::new(0, 0).is_valid());
         assert!(!ShortcutBinding::new(0x11, 0x31).is_valid()); // 不分左右的 Ctrl
         assert!(!ShortcutBinding::new(0xA0, 0x31).is_valid()); // Shift
@@ -2080,6 +2085,16 @@ mod sc485_tests {
         // 另一侧的 Ctrl 是录音热键 ⇒ 不冲突
         hk.vk_code = VK_LCONTROL;
         assert_eq!(RCTRL_1.conflict_with(&hk, &tr), None);
+        // Command 单键是录音热键 ⇒ 只冲突同侧 Command
+        hk.vk_code = VK_RWIN;
+        assert_eq!(
+            ShortcutBinding::new(VK_RWIN, 0x31).conflict_with(&hk, &tr),
+            Some(ShortcutConflict::RecordingKey)
+        );
+        assert_eq!(
+            ShortcutBinding::new(VK_LWIN, 0x31).conflict_with(&hk, &tr),
+            None
+        );
         // 已启用的翻译热键
         hk.vk_code = 0x78;
         tr.enabled = true;
@@ -2105,6 +2120,13 @@ mod sc485_tests {
             ShortcutBinding::new(VK_LMENU, 0x31).conflict_with(&hk, &tr),
             Some(ShortcutConflict::SameAsRecording)
         );
+        // Command 组合对 0x0008 标志（不误判为 Ctrl）
+        hk.modifiers = 0x0008;
+        assert_eq!(
+            ShortcutBinding::new(VK_LWIN, 0x31).conflict_with(&hk, &tr),
+            Some(ShortcutConflict::SameAsRecording)
+        );
+        assert_eq!(RCTRL_1.conflict_with(&hk, &tr), None);
     }
 
     #[test]

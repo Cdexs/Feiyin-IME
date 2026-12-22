@@ -107,13 +107,54 @@ mod capture {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod capture {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::io::AsRawFd;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static HELD: Mutex<Option<File>> = Mutex::new(None);
+
+    fn lock_path() -> PathBuf {
+        if let Some(dir) = dirs::config_dir().or_else(dirs::data_dir) {
+            return dir.join("feiyin-ime").join(".shortcut-capture.lock");
+        }
+        std::env::temp_dir().join("feiyin-ime-shortcut-capture.lock")
+    }
+
+    pub fn set(active: bool) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if active {
+            if held.is_none() {
+                let path = lock_path();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(file) = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                {
+                    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    if rc == 0 {
+                        *held = Some(file);
+                    }
+                }
+            }
+        } else {
+            let _ = held.take();
+        }
+    }
+}
+
 /// 快捷方式对话框开始 / 结束录制新组合。
 #[tauri::command]
 pub fn set_shortcut_capture(active: bool) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     capture::set(active);
-    // TODO(macOS team)：主程序快捷方式监听实现后，在此提供同等的「录制期间放行」信号。
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = active;
 }
 

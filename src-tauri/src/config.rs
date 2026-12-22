@@ -321,7 +321,7 @@ pub struct AppConfig {
     pub shortcuts: ShortcutsConfig,
 }
 
-/// SC-LLM-485 / SC-PUNCT-486: one sided Ctrl/Alt (VK 0xA2..=0xA5) + one letter/digit; 0 = unset.
+/// SC-LLM-485 / SC-PUNCT-486: one sided Ctrl/Alt (VK 0xA2..=0xA5) or Command (0x5B..=0x5C) + one letter/digit; 0 = unset.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShortcutBinding {
     pub modifier: u32,

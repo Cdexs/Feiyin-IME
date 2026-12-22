@@ -446,4 +446,43 @@ describe('HotkeySettings — 键名 i18n', () => {
     render(<HotkeySettingsPage config={{ ...base, ui_language: 'Chinese' }} updateConfig={vi.fn()} />);
     expect(screen.getByRole('button', { name: zhHans.shortcut_mod_right_ctrl })).toBeInTheDocument();
   });
+
+  it('HOTKEY-MAC-CMD-1: macOS 支持单独录制左/右 Command 与 Cmd+J 为语音/翻译热键', async () => {
+    const platSpy = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'check_hotkey_available') return true;
+      return null;
+    });
+    try {
+      const { container, updateConfig } = renderPage();
+      expect(screen.getByText(zhHans.hotkey_click_to_change_mac)).toBeInTheDocument();
+
+      // 左 Command 单键语音热键 -> vk=0x5B, modifiers=0, display='Left Cmd'
+      const rec = startRecording(container);
+      fireEvent.keyDown(rec, { code: 'MetaLeft' });
+      expect(rec.textContent).toBe(zhHans.shortcut_mod_left_cmd);
+      fireEvent.keyUp(rec, { code: 'MetaLeft' });
+      await waitFor(() => expect(updateConfig).toHaveBeenCalled());
+      expect(updateConfig.mock.calls[0][0].hotkey).toMatchObject({
+        vk_code: 0x5B,
+        modifiers: 0,
+        display_name: 'Left Cmd',
+      });
+
+      // 右 Command 作为翻译热键 -> vk=0x5C, display='Right Cmd'
+      fireEvent.click(screen.getByRole('button', { name: zhHans.hotkey_translation_tab }));
+      const transBtn = container.querySelector<HTMLButtonElement>('.hotkey-key-btn');
+      fireEvent.click(transBtn!);
+      const transRec = container.querySelector<HTMLElement>('.hotkey-key-listening')!;
+      fireEvent.keyDown(transRec, { code: 'MetaRight' });
+      await waitFor(() => expect(updateConfig).toHaveBeenCalledTimes(2));
+      expect(updateConfig.mock.calls[1][0].translation).toMatchObject({
+        vk_code: 0x5C,
+        display_name: 'Right Cmd',
+      });
+    } finally {
+      platSpy.mockRestore();
+    }
+  });
 });
+

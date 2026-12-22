@@ -26,16 +26,33 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutAction, ShortcutBinding> = {
   chinese_script_toggle: { modifier: 0xa3, key: 0x33 },
 };
 
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /mac/i.test(navigator.platform || navigator.userAgent || '');
+}
+
 /** 浏览器 KeyboardEvent.code → 分左右的功能键 VK。 */
-const SIDED_MODIFIER_VK: Record<string, number> = {
+const BASE_MODIFIER_VK: Record<string, number> = {
   ControlLeft: 0xa2,
   ControlRight: 0xa3,
   AltLeft: 0xa4,
   AltRight: 0xa5,
 };
 
-/** 不允许夹带的其他修饰键（主程序要求「恰好」一个功能键）。 */
-const OTHER_MODIFIER_CODES = new Set(['ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight']);
+const MAC_COMMAND_VK: Record<string, number> = {
+  MetaLeft: 0x5b,
+  MetaRight: 0x5c,
+};
+
+function allowedModifierMap(mac: boolean = isMacPlatform()): Record<string, number> {
+  return mac ? { ...BASE_MODIFIER_VK, ...MAC_COMMAND_VK } : BASE_MODIFIER_VK;
+}
+
+function disallowedModifierCodes(mac: boolean = isMacPlatform()): Set<string> {
+  return mac
+    ? new Set(['ShiftLeft', 'ShiftRight'])
+    : new Set(['ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight']);
+}
 
 /** KeyA..KeyZ / Digit0..Digit9 → VK；其他键返回 undefined。 */
 export function mainKeyVk(code: string): number | undefined {
@@ -48,7 +65,10 @@ export function mainKeyVk(code: string): number | undefined {
 
 export function isValidBinding(b: ShortcutBinding | undefined | null): b is ShortcutBinding {
   if (!b) return false;
-  const modOk = b.modifier >= 0xa2 && b.modifier <= 0xa5;
+  const modOk =
+    (b.modifier >= 0xa2 && b.modifier <= 0xa5) ||
+    b.modifier === 0x5b ||
+    b.modifier === 0x5c;
   const keyOk = (b.key >= 0x30 && b.key <= 0x39) || (b.key >= 0x41 && b.key <= 0x5a);
   return modOk && keyOk;
 }
@@ -64,11 +84,14 @@ export function bindingOf(config: any, action: ShortcutAction): ShortcutBinding 
 type T = ReturnType<typeof getTranslations>;
 
 export function modifierName(vk: number, t: T): string {
+  const mac = isMacPlatform();
   switch (vk) {
     case 0xa2: return t.shortcut_mod_left_ctrl;
     case 0xa3: return t.shortcut_mod_right_ctrl;
-    case 0xa4: return t.shortcut_mod_left_alt;
-    case 0xa5: return t.shortcut_mod_right_alt;
+    case 0xa4: return mac ? t.shortcut_mod_left_opt : t.shortcut_mod_left_alt;
+    case 0xa5: return mac ? t.shortcut_mod_right_opt : t.shortcut_mod_right_alt;
+    case 0x5b: return t.shortcut_mod_left_cmd;
+    case 0x5c: return t.shortcut_mod_right_cmd;
     default: return '';
   }
 }
@@ -87,7 +110,12 @@ export function shortcutConflict(b: ShortcutBinding, config: any): ShortcutConfl
   const translation = config?.translation ?? {};
   if (hotkey.vk_code === b.modifier) return 'recording';
   if (translation.enabled && translation.vk_code && translation.vk_code === b.modifier) return 'translation';
-  const modFlag = b.modifier <= 0xa3 ? 0x0002 : 0x0001;
+  const modFlag =
+    b.modifier === 0x5b || b.modifier === 0x5c
+      ? 0x0008
+      : b.modifier <= 0xa3
+        ? 0x0002
+        : 0x0001;
   if (hotkey.vk_code === b.key && hotkey.modifiers === modFlag) return 'combo';
   return null;
 }
@@ -193,11 +221,13 @@ const ShortcutSetting: React.FC<Props> = ({ config, updateConfig, action }) => {
     setOpen(false);
   };
 
-  const modifierPreview = () =>
-    Object.keys(SIDED_MODIFIER_VK)
+  const modifierPreview = () => {
+    const modMap = allowedModifierMap();
+    return Object.keys(modMap)
       .filter((c) => pressedRef.current.has(c))
-      .map((c) => modifierName(SIDED_MODIFIER_VK[c], t))
+      .map((c) => modifierName(modMap[c], t))
       .join('+');
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     e.preventDefault();
@@ -208,7 +238,10 @@ const ShortcutSetting: React.FC<Props> = ({ config, updateConfig, action }) => {
       stopListening();
       return;
     }
-    if (code in SIDED_MODIFIER_VK || OTHER_MODIFIER_CODES.has(code)) {
+    const mac = isMacPlatform();
+    const modMap = allowedModifierMap(mac);
+    const otherMods = disallowedModifierCodes(mac);
+    if (code in modMap || otherMods.has(code)) {
       // AltGr：系统先合成一个 左Ctrl 再报 右Alt（按住时连发也成对）—— 记成 右Alt，不当成 左Ctrl+右Alt。
       if (code === 'ControlLeft' && altGrSynthRef.current) return;
       if (code === 'AltRight' && pressedRef.current.has('ControlLeft')) {
@@ -227,13 +260,13 @@ const ShortcutSetting: React.FC<Props> = ({ config, updateConfig, action }) => {
       return;
     }
     const held = [...pressedRef.current];
-    const sided = held.filter((c) => c in SIDED_MODIFIER_VK);
-    const extra = held.some((c) => OTHER_MODIFIER_CODES.has(c));
+    const sided = held.filter((c) => c in modMap);
+    const extra = held.some((c) => otherMods.has(c));
     if (sided.length !== 1 || extra) {
-      setCaptureError(t.shortcut_need_modifier);
+      setCaptureError(mac ? t.shortcut_need_modifier_mac : t.shortcut_need_modifier);
       return;
     }
-    setPending({ modifier: SIDED_MODIFIER_VK[sided[0]], key });
+    setPending({ modifier: modMap[sided[0]], key });
     setCaptureError(null);
     stopListening();
   };
@@ -325,7 +358,7 @@ const ShortcutSetting: React.FC<Props> = ({ config, updateConfig, action }) => {
                     {preview || t.shortcut_press_new}
                   </div>
                 )}
-                <span className="hotkey-key-hint">{t.shortcut_rule_hint}</span>
+                <span className="hotkey-key-hint">{isMacPlatform() ? t.shortcut_rule_hint_mac : t.shortcut_rule_hint}</span>
               </div>
               {error && (
                 <div className="shortcut-dialog-error" role="alert">
