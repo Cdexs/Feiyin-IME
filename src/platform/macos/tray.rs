@@ -7,16 +7,17 @@
 //! Windows 对齐点：
 //! - 菜单结构：设置 / 分隔线 / 退出（与 Windows 托盘 1:1）
 //! - 文案走 `i18n::get(ui_language)`，不硬编码
-//! - 左键点击弹菜单（macOS 惯例），双击图标打开设置
+//! - 左/右键点击弹菜单（macOS 惯例），菜单首项打开设置
+//! - 图标复用主程序 `128x128.png` 以 `18×18pt` Retina 逻辑尺寸显示
 //! - 退出复用 `platform::request_stop()` 链（MACOS-P4-EXIT-001）
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::Sender;
 use objc2::rc::Retained;
-use objc2::runtime::NSObject;
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::runtime::{AnyObject, NSObject};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
-use objc2_foundation::{MainThreadMarker, NSData, NSString};
+use objc2_foundation::{MainThreadMarker, NSData, NSSize, NSString};
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::sync::OnceLock;
@@ -85,20 +86,12 @@ pub fn build_tray(
     let status_item =
         unsafe { NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength) };
 
-    // Tooltip + icon. `NSStatusItem` deprecated setters mirror the button's,
-    // and are exposed on the generated binding directly.
+    // Tooltip + icon via NSStatusItem.button() (replaces deprecated direct setters).
     let tooltip = TrayState::Idle.tooltip(ui_language);
     let icon = tray_state_icon(TrayState::Idle, mtm);
-    unsafe {
-        status_item.setToolTip(Some(&NSString::from_str(tooltip)));
-        status_item.setImage(Some(&icon));
-        // Menu on left/right click is automatic once `menu` is set.
-        status_item.setTarget(Some(&*bridge));
-        // Double-click opens settings.
-        status_item.setDoubleAction(Some(sel!(openSettings:)));
-    }
+    apply_status_item_button(&status_item, &icon, tooltip);
 
-    // Menu: Settings / Separator / Exit.
+    // Menu: Settings / Separator / Exit. Once `menu` is set, left/right clicks open it natively.
     let menu = build_tray_menu(ui_language, &bridge, mtm);
     unsafe {
         status_item.setMenu(Some(&menu));
@@ -178,10 +171,24 @@ pub fn set_tray_state(tray: &StatusBarTray, state: TrayState, ui_language: UiLan
     };
 
     let icon = tray_state_icon(state, mtm);
+    apply_status_item_button(&tray.status_item, &icon, state.tooltip(ui_language));
+}
+
+fn apply_status_item_button(
+    status_item: &NSStatusItem,
+    icon: &objc2_app_kit::NSImage,
+    tooltip: &str,
+) {
+    let ns_tooltip = NSString::from_str(tooltip);
     unsafe {
-        tray.status_item
-            .setToolTip(Some(&NSString::from_str(state.tooltip(ui_language))));
-        tray.status_item.setImage(Some(&icon));
+        let button: Option<Retained<AnyObject>> = msg_send_id![status_item, button];
+        if let Some(btn) = button {
+            let _: () = msg_send![&*btn, setImage: Some(icon)];
+            let _: () = msg_send![&*btn, setToolTip: Some(&*ns_tooltip)];
+        } else {
+            status_item.setImage(Some(icon));
+            status_item.setToolTip(Some(&ns_tooltip));
+        }
     }
 }
 
@@ -230,7 +237,7 @@ fn build_tray_menu(
         (&settings, crate::ui::menu_icons::settings_icon_rgba(18)),
         (&exit, crate::ui::menu_icons::exit_icon_rgba(18)),
     ] {
-        if let Some(img) = nsimage_from_rgba(18, 18, &rgba) {
+        if let Some(img) = nsimage_from_rgba(18, 18, &rgba, MENU_ICON_SIZE_PT) {
             unsafe { item.setImage(Some(&img)) };
         }
     }
@@ -239,62 +246,137 @@ fn build_tray_menu(
 }
 
 // ============================================================================
-// Icon generation (macOS NSImage from RGBA, aligned to Windows tray colors)
+// Icon generation (mini main-app microphone icon at 18x18pt Retina size)
 // ============================================================================
 
-fn tray_state_icon(state: TrayState, _mtm: MainThreadMarker) -> Retained<objc2_app_kit::NSImage> {
-    // Reproduce Windows tray.rs color semantics per state.
-    let color: [u8; 3] = match state {
-        TrayState::Idle => [0xFF, 0x6B, 0x35],
-        TrayState::Recording => [0xFF, 0x3B, 0x30],
-        TrayState::Processing => [0xFF, 0xA5, 0x00],
-        TrayState::Error => [0xFF, 0x33, 0x33],
-    };
+/// Embedded main app icon (orange rounded square + metallic microphone, 128x128 PNG).
+/// Rendered at 18x18pt logical size in the macOS menu bar so the tray matches
+/// the main window, About page, and Windows tray icon style.
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/128x128.png");
+const TRAY_ICON_SIZE_PT: f64 = 18.0;
+const MENU_ICON_SIZE_PT: f64 = 18.0;
+const BADGE_SSAA: u32 = 4;
 
-    let (width, height, rgba) = make_tray_icon_rgba(color);
-    nsimage_from_rgba(width, height, &rgba).unwrap_or_else(|| fallback_image())
+fn tray_badge_color(state: TrayState) -> Option<[u8; 3]> {
+    match state {
+        TrayState::Idle => None,
+        TrayState::Recording => Some([0xFF, 0x3B, 0x30]),
+        TrayState::Processing => Some([0xFF, 0xB8, 0x00]),
+        TrayState::Error => Some([0xD9, 0x26, 0x26]),
+    }
 }
 
-fn make_tray_icon_rgba(color: [u8; 3]) -> (u32, u32, Vec<u8>) {
-    const S: u32 = 32;
-    let mut px = vec![0u8; (S * S * 4) as usize];
+fn tray_state_icon(state: TrayState, _mtm: MainThreadMarker) -> Retained<objc2_app_kit::NSImage> {
+    if state == TrayState::Idle {
+        if let Some(img) = nsimage_from_png(TRAY_ICON_PNG, TRAY_ICON_SIZE_PT) {
+            return img;
+        }
+    } else if let Some((width, height, rgba)) = make_tray_icon_rgba(state) {
+        if let Some(img) = nsimage_from_rgba(width, height, &rgba, TRAY_ICON_SIZE_PT) {
+            return img;
+        }
+    }
+    fallback_image()
+}
 
-    for y in 0..S {
-        for x in 0..S {
-            let i = ((y * S + x) * 4) as usize;
-            let (fx, fy) = (x as f32 - 15.5, y as f32 - 15.5);
-            if fx * fx + fy * fy > 225.0 {
+fn make_tray_icon_rgba(state: TrayState) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(TRAY_ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    let mut px = img.into_raw();
+    if let Some(color) = tray_badge_color(state) {
+        overlay_status_badge(&mut px, width, height, color);
+    }
+    Some((width, height, px))
+}
+
+fn overlay_status_badge(px: &mut [u8], width: u32, height: u32, rgb: [u8; 3]) {
+    let s = width.min(height) as f32;
+    let cx = s * 0.79;
+    let cy = s * 0.79;
+    let r_outer = s * 0.19;
+    let r_inner = s * 0.13;
+    let r_outer_sq = r_outer * r_outer;
+    let r_inner_sq = r_inner * r_inner;
+    let cull_sq = (r_outer + 2.0) * (r_outer + 2.0);
+    let sub = BADGE_SSAA as f32;
+    let total = (BADGE_SSAA * BADGE_SSAA) as f32;
+
+    for y in 0..height {
+        let dy_c = y as f32 + 0.5 - cy;
+        for x in 0..width {
+            let dx_c = x as f32 + 0.5 - cx;
+            if dx_c * dx_c + dy_c * dy_c > cull_sq {
+                continue;
+            }
+            let mut outer_hits = 0u32;
+            let mut inner_hits = 0u32;
+            for sy in 0..BADGE_SSAA {
+                let fy = y as f32 + (sy as f32 + 0.5) / sub;
+                let dy = fy - cy;
+                for sx in 0..BADGE_SSAA {
+                    let fx = x as f32 + (sx as f32 + 0.5) / sub;
+                    let dx = fx - cx;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= r_outer_sq {
+                        outer_hits += 1;
+                    }
+                    if d2 <= r_inner_sq {
+                        inner_hits += 1;
+                    }
+                }
+            }
+            if outer_hits == 0 {
                 continue;
             }
 
-            px[i] = color[0];
-            px[i + 1] = color[1];
-            px[i + 2] = color[2];
-            px[i + 3] = 0xFF;
+            let oa = outer_hits as f32 / total;
+            let ia = inner_hits as f32 / total;
+            let i = ((y * width + x) * 4) as usize;
+            let ba = px[i + 3] as f32 / 255.0;
+            let (mut r, mut g, mut b) = (px[i] as f32, px[i + 1] as f32, px[i + 2] as f32);
 
-            let mx = x as i32 - 16;
-            let my = y as i32 - 16;
-            let in_body = mx.abs() <= 3 && (-7..=3).contains(&my);
-            let in_cap = ((mx * mx + (my + 7) * (my + 7)) as f32).sqrt() <= 3.5 && my <= -7;
-            let in_stand = mx == 0 && (3..=8).contains(&my);
-            let in_base = mx.abs() <= 4 && my == 8;
+            // Composite white ring over existing icon pixel (premultiplied math).
+            r = 255.0 * oa + r * ba * (1.0 - oa);
+            g = 255.0 * oa + g * ba * (1.0 - oa);
+            b = 255.0 * oa + b * ba * (1.0 - oa);
+            let mut a = oa + ba * (1.0 - oa);
 
-            if in_body || in_cap || in_stand || in_base {
-                px[i] = 0xFF;
-                px[i + 1] = 0xFF;
-                px[i + 2] = 0xFF;
-                px[i + 3] = 0xFF;
+            // Composite colored status dot over white ring.
+            if ia > 0.0 {
+                r = rgb[0] as f32 * ia + r * (1.0 - ia);
+                g = rgb[1] as f32 * ia + g * (1.0 - ia);
+                b = rgb[2] as f32 * ia + b * (1.0 - ia);
+                a = ia + a * (1.0 - ia);
+            }
+
+            if a > 0.0 {
+                px[i] = (r / a + 0.5).clamp(0.0, 255.0) as u8;
+                px[i + 1] = (g / a + 0.5).clamp(0.0, 255.0) as u8;
+                px[i + 2] = (b / a + 0.5).clamp(0.0, 255.0) as u8;
+                px[i + 3] = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
         }
     }
+}
 
-    (S, S, px)
+fn nsimage_from_png(
+    png_bytes: &[u8],
+    logical_size_pt: f64,
+) -> Option<Retained<objc2_app_kit::NSImage>> {
+    unsafe {
+        let data =
+            NSData::dataWithBytes_length(png_bytes.as_ptr() as *mut c_void, png_bytes.len() as _);
+        let img = objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data)?;
+        let _: () = msg_send![&*img, setSize: NSSize::new(logical_size_pt, logical_size_pt)];
+        Some(img)
+    }
 }
 
 fn nsimage_from_rgba(
     width: u32,
     height: u32,
     rgba: &[u8],
+    logical_size_pt: f64,
 ) -> Option<Retained<objc2_app_kit::NSImage>> {
     // Encode RGBA as PNG in memory, then load via NSImage::initWithData.
     // This avoids needing NSBitmapImageRep / NSImageRep features.
@@ -315,17 +397,11 @@ fn nsimage_from_rgba(
         }
     }
 
-    unsafe {
-        let data =
-            NSData::dataWithBytes_length(png_buf.as_ptr() as *mut c_void, png_buf.len() as _);
-        objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data)
-    }
+    nsimage_from_png(&png_buf, logical_size_pt)
 }
 
 fn fallback_image() -> Retained<objc2_app_kit::NSImage> {
-    // Solid 16x16 orange square as ultimate fallback.
-    let (w, h, rgba) = make_tray_icon_rgba([0xFF, 0x6B, 0x35]);
-    nsimage_from_rgba(w, h, &rgba).expect("fallback NSImage must work")
+    nsimage_from_png(TRAY_ICON_PNG, TRAY_ICON_SIZE_PT).expect("fallback tray NSImage must load")
 }
 
 // ============================================================================
@@ -370,5 +446,50 @@ impl TrayBridge {
     fn new(tx: Sender<TrayCommand>, _mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc().set_ivars(TrayBridgeIvars { tx });
         unsafe { msg_send_id![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel_at(px: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    }
+
+    #[test]
+    fn tray_idle_icon_reuses_app_icon_with_transparent_corners() {
+        let (w, h, px) = make_tray_icon_rgba(TrayState::Idle).expect("idle icon decodes");
+        assert_eq!((w, h), (128, 128));
+        assert_eq!(pixel_at(&px, w, 0, 0)[3], 0);
+        assert_eq!(pixel_at(&px, w, w - 1, 0)[3], 0);
+        assert_eq!(pixel_at(&px, w, 0, h - 1)[3], 0);
+        assert_eq!(pixel_at(&px, w, w - 1, h - 1)[3], 0);
+        // Center holds the opaque metallic microphone.
+        assert_eq!(pixel_at(&px, w, w / 2, h / 2)[3], 255);
+    }
+
+    #[test]
+    fn tray_active_states_add_corner_badge_without_covering_center() {
+        let (w, h, idle) = make_tray_icon_rgba(TrayState::Idle).expect("idle icon");
+        let center = (w / 2, h / 2);
+        let badge_center = ((w as f32 * 0.79) as u32, (h as f32 * 0.79) as u32);
+        for (state, expected_rgb) in [
+            (TrayState::Recording, [0xFF, 0x3B, 0x30]),
+            (TrayState::Processing, [0xFF, 0xB8, 0x00]),
+            (TrayState::Error, [0xD9, 0x26, 0x26]),
+        ] {
+            let (sw, sh, px) = make_tray_icon_rgba(state).expect("state icon");
+            assert_eq!((sw, sh), (w, h));
+            assert_eq!(
+                pixel_at(&px, w, center.0, center.1),
+                pixel_at(&idle, w, center.0, center.1),
+                "center microphone pixel must remain intact for {state:?}"
+            );
+            let dot = pixel_at(&px, w, badge_center.0, badge_center.1);
+            assert_eq!(dot[3], 255);
+            assert_eq!(&dot[..3], &expected_rgb);
+        }
     }
 }

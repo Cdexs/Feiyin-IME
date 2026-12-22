@@ -5,7 +5,7 @@
 //!
 //! Windows 侧对应物：
 //! - 隐藏 controller 窗口 -> NSApplication with .accessory
-//! - GetMessageW 消息泵   -> CFRunLoopRunInMode
+//! - GetMessageW 消息泵   -> NSApplication nextEventMatchingMask + sendEvent (驱动 CFRunLoop)
 //! - 15ms SetTimer        -> 15ms CFRunLoopTimer
 //! - WM_APP_* 自定义消息  -> CFRunLoopSource (signal + wake up)
 //! - PostMessageW 唤醒    -> CFRunLoopSourceSignal + CFRunLoopWakeUp
@@ -14,12 +14,15 @@ use anyhow::{anyhow, Result};
 use core_foundation_sys::base::kCFAllocatorDefault;
 use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopAddTimer,
-    CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRunInMode, CFRunLoopSourceContext,
-    CFRunLoopSourceCreate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopStop,
-    CFRunLoopTimerContext, CFRunLoopTimerCreate, CFRunLoopTimerRef, CFRunLoopWakeUp,
+    CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopSourceContext, CFRunLoopSourceCreate,
+    CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopStop, CFRunLoopTimerContext,
+    CFRunLoopTimerCreate, CFRunLoopTimerRef, CFRunLoopWakeUp,
 };
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{msg_send, msg_send_id};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use objc2_foundation::MainThreadMarker;
+use objc2_foundation::{MainThreadMarker, NSString};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -72,6 +75,10 @@ pub fn destroy_controller_window() -> Result<()> {
 /// - Installs a 15ms CFRunLoopTimer that polls the hotkey listener and logs events.
 /// - Runs until `request_stop()` is called.
 pub fn run_message_loop() -> Result<()> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| anyhow!("run_message_loop must be called on the main thread"))?;
+    let app = NSApplication::sharedApplication(mtm);
+
     // Keep the original accessibility check from the stub.
     crate::platform::macos::accessibility::ensure_accessibility_at_startup()?;
 
@@ -129,13 +136,30 @@ pub fn run_message_loop() -> Result<()> {
         CFRunLoopAddTimer(run_loop, timer, kCFRunLoopDefaultMode);
     }
 
-    log::info!("macOS message loop started (CFRunLoop, 15ms timer)");
+    let date_cls = AnyClass::get("NSDate").ok_or_else(|| anyhow!("NSDate class not found"))?;
+    let default_mode = NSString::from_str("kCFRunLoopDefaultMode");
 
-    // Run the loop. Return every 250ms to check STOP_REQUESTED, then re-enter.
+    log::info!("macOS message loop started (AppKit NSEvent pump + 15ms CFRunLoopTimer)");
+
+    // Pump AppKit's NSEvent queue while driving CFRunLoop timers & sources on DefaultMode.
+    // Pure CFRunLoopRunInMode leaves AppKit NSEvents unconsumed, preventing NSStatusItem
+    // menus from opening and blocking RecordingOverlay mouse/keyboard interactions.
     while !STOP_REQUESTED.load(Ordering::Acquire) {
-        unsafe {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
-        }
+        autoreleasepool(|_| unsafe {
+            let until: Retained<AnyObject> =
+                msg_send_id![date_cls, dateWithTimeIntervalSinceNow: 0.25_f64];
+            let event: Option<Retained<AnyObject>> = msg_send_id![
+                &*app,
+                nextEventMatchingMask: u64::MAX,
+                untilDate: Some(&*until),
+                inMode: &*default_mode,
+                dequeue: true
+            ];
+            if let Some(event) = event {
+                let _: () = msg_send![&*app, sendEvent: &*event];
+                let _: () = msg_send![&*app, updateWindows];
+            }
+        });
     }
 
     log::info!("macOS message loop stopping");
