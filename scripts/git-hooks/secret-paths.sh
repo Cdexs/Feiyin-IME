@@ -56,6 +56,10 @@ scan_paths() {
     elif case "$ldir" in collab/evidence|collab/evidence/*|collab/research|collab/research/*) true ;; *) false ;; esac; then
       # 事故目录（[SECRET-IN-REPO-001]）：口述语料 / LLM 实验 dump，即使被 -f 强加也拒绝
       reason="collab 事故目录（口述语料 / 实验 dump，内容正则的永久盲区）"
+    elif [ "$lbase" = "mcp_config.json" ] || [ "$lbase" = "hindsight_mcp.py" ]; then
+      reason="本地/会话级 MCP 配置或调用脚本，禁止入库（请保存在用户目录 ~/.gemini/）"
+    elif case "$ldir" in .agents/skills/hindsight-memory|.agents/skills/hindsight-memory/*|.agents/skills/hindsight-memory-*|.agents/skills/hindsight-memory-*/*) true ;; *) false ;; esac; then
+      reason="私有记忆技能目录（SKILL.md 与配套脚本），只许保存在用户级技能目录 ~/.gemini/skills/"
     fi
     [ -n "$reason" ] && printf '%s — %s\n' "$p" "$reason"
   done

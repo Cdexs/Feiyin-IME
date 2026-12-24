@@ -173,3 +173,9 @@ debug-audio/
 
 # ===== 本地临时测试目录（Gavin 2026-10-19：本地测试 / PoC 的代码与文档都放这里，不推送，用完及时清理）=====
 /localtest/
+
+# ===== 本地/会话级 MCP 配置与记忆技能（禁止入库）=====
+mcp_config.json
+hindsight_mcp.py
+/.agents/skills/hindsight-memory/
+/.agents/skills/hindsight-memory-*/
