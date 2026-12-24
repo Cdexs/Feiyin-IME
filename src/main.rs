@@ -139,6 +139,8 @@ enum PipelineEvent {
         usize,
     ),
     Processing(String),
+    /// 在最终文本注入前先隐藏「识别处理中」浮层（不复位托盘 / SESSION_BUSY，避免注入期间重入）。
+    HideProcessing,
     Done,
     Cancelled,
     FocusLost(String),
@@ -254,6 +256,10 @@ static STREAMING_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// 每个 session 的 `Start` 复位，避免跨代复用陈旧值。
 #[cfg(target_os = "windows")]
 static STOP_RECEIVED_TICK: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static PROCESSING_HIDE_REQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static PROCESSING_HIDE_ACK: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy)]
 #[cfg(target_os = "windows")]
 struct SendHwnd(isize);
@@ -2105,6 +2111,7 @@ fn run_overlay_thread(
                 }
                 OverlayCommand::Hide | OverlayCommand::RestoreAndHide => {
                     let restore = matches!(command, OverlayCommand::RestoreAndHide);
+                    let hide_ack = PROCESSING_HIDE_REQ.load(Ordering::Acquire);
                     if let Ok(mut state) = shared_state.lock() {
                         // ASR-038-C-REWORK-001: single-point safeguard — do not tear down the EDIT control
                         // while the user is actively editing. The controller will also suppress Hide while
@@ -2121,6 +2128,7 @@ fn run_overlay_thread(
                             )
                         {
                             log::info!("ASR-038-C: Hide suppressed while overlay is in StreamingEditing state");
+                            PROCESSING_HIDE_ACK.fetch_max(hide_ack, Ordering::Release);
                             continue;
                         }
                         destroy_edit_control(&mut state);
@@ -2161,6 +2169,7 @@ fn run_overlay_thread(
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
+                    PROCESSING_HIDE_ACK.fetch_max(hide_ack, Ordering::Release);
                 }
                 OverlayCommand::Shutdown => {
                     if let Ok(mut state) = shared_state.lock() {
@@ -7336,6 +7345,17 @@ fn process_controller_events(
                 }
                 platform::notify_translate_poll_stop();
             }
+            PipelineEvent::HideProcessing => {
+                if OVERLAY_EDITING.load(Ordering::Acquire) {
+                    log::info!("ASR-038-C: suppressing HideProcessing while editing");
+                    PROCESSING_HIDE_ACK.fetch_max(
+                        PROCESSING_HIDE_REQ.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
+                } else {
+                    overlay_handle.send(OverlayCommand::Hide);
+                }
+            }
             PipelineEvent::FocusLost(text) => {
                 OVERLAY_EDITING.store(false, Ordering::Release);
                 set_tray_state(tray, TrayState::Idle, ui_language);
@@ -9144,7 +9164,9 @@ fn overlay_request_for_event(event: &PipelineEvent) -> platform::OverlayRequest 
                 tentative_tail: *tentative,
             }
         }
-        PipelineEvent::Done | PipelineEvent::Cancelled => platform::OverlayRequest::Hide,
+        PipelineEvent::HideProcessing | PipelineEvent::Done | PipelineEvent::Cancelled => {
+            platform::OverlayRequest::Hide
+        }
     }
 }
 
@@ -9185,6 +9207,15 @@ fn handle_pipeline_event(
             platform::set_recording_active(false);
             platform::request_tray_state(TrayState::Processing, ui_language);
             platform::request_overlay(platform::OverlayRequest::ShowProcessing(msg.clone()));
+        }
+        PipelineEvent::HideProcessing => {
+            if OVERLAY_EDITING.load(Ordering::Acquire) {
+                log::info!("macOS pipeline: suppressing HideProcessing while editing");
+                platform::ack_overlay_hide_suppressed();
+                return;
+            }
+            log::debug!("macOS pipeline: HideProcessing before text injection");
+            platform::request_overlay(platform::OverlayRequest::Hide);
         }
         PipelineEvent::Done => {
             platform::notify_translate_poll_stop();
@@ -9865,7 +9896,47 @@ fn run_pipeline_core(
     );
 }
 
-/// FLASH-P3-B：最终文字的收尾 —— 记使用统计、上屏（失焦则预览）、发 Done / FormatFailed。
+/// 注入前等待「识别处理中」浮层真正完成隐藏的上限（正常 < 2ms；超时不阻塞上屏）。
+const PROCESSING_HIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn begin_processing_hide() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        PROCESSING_HIDE_REQ.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    #[cfg(target_os = "macos")]
+    {
+        platform::overlay_hide_seq().saturating_add(1)
+    }
+}
+
+fn processing_hide_completed(target: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        PROCESSING_HIDE_ACK.load(Ordering::Acquire) >= target
+    }
+    #[cfg(target_os = "macos")]
+    {
+        platform::overlay_hide_seq() >= target
+    }
+}
+
+fn hide_processing_before_inject(event_tx: &crossbeam_channel::Sender<PipelineEvent>) {
+    let target = begin_processing_hide();
+    send_event(event_tx, PipelineEvent::HideProcessing);
+    let deadline = std::time::Instant::now() + PROCESSING_HIDE_TIMEOUT;
+    while !processing_hide_completed(target) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if !processing_hide_completed(target) {
+        log::debug!(
+            "Processing overlay hide ack timed out after {:?}; proceeding with injection",
+            PROCESSING_HIDE_TIMEOUT
+        );
+    }
+}
+
+/// FLASH-P3-B：最终文字的收尾 —— 记使用统计、先关「识别处理中」浮层再上屏（失焦则预览）、发 Done / FormatFailed。
 /// 直连阿里（本机处理完）与连 flashasr（服务端处理完）共用。
 fn deliver_final(
     final_text: String,
@@ -9901,6 +9972,8 @@ fn deliver_final(
         log::info!("Focus lost, showing preview");
         send_event(event_tx, PipelineEvent::FocusLost(final_text));
     } else {
+        // 先关闭「识别处理中」窗口并等待隐藏生效，再进行最终文本注入。
+        hide_processing_before_inject(event_tx);
         log::info!("Injecting text...");
         if let Err(e) = platform::inject_text_for_window(
             &final_text,
@@ -11410,9 +11483,16 @@ mod focus_lost_logic_tests {
             body.contains(concat!("inject_text_for_window", "(")),
             "deliver_final 必须使用带 target_hwnd 校验的 inject_text_for_window 防止注入前切焦误粘贴"
         );
+        let hide_pos = body
+            .find(concat!("hide_processing_before_inject", "(event_tx)"))
+            .expect("deliver_final 必须先调用 hide_processing_before_inject(event_tx) 关闭「识别处理中」窗口");
         let err_branch = body
             .find(concat!("if let Err(e) = platform::inject_text_for_window", ""))
             .expect("deliver_final 必须显式处理 inject_text_for_window 返回 Err");
+        assert!(
+            hide_pos < err_branch,
+            "deliver_final 必须先关闭「识别处理中」窗口再执行文本注入"
+        );
         let after_err = &body[err_branch..];
         assert!(
             after_err.contains(concat!("PipelineEvent::FocusLost", "(final_text)")),
@@ -11741,6 +11821,11 @@ mod overlay_wire_tests {
             "FormatFailed 必须映射为 ShowError{{空文案, auto_close_ms:2500}}"
         );
 
+        assert_eq!(
+            overlay_request_for_event(&PipelineEvent::HideProcessing),
+            OverlayRequest::Hide,
+            "HideProcessing 必须映射为 Hide"
+        );
         assert_eq!(
             overlay_request_for_event(&PipelineEvent::Done),
             OverlayRequest::Hide,

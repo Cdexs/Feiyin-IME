@@ -295,6 +295,18 @@ fn trigger_cancel_signals() {
     }
 }
 
+static HIDE_DONE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 当前已完成隐藏（含被编辑态压制跳过）的序号；供 worker 在注入前确认浮层已关闭。
+pub fn overlay_hide_seq() -> u64 {
+    HIDE_DONE_SEQ.load(Ordering::Acquire)
+}
+
+/// 编辑态压制 `HideProcessing` 时立即推进完成序号，避免注入线程白等超时。
+pub fn ack_overlay_hide_suppressed() {
+    HIDE_DONE_SEQ.fetch_add(1, Ordering::Release);
+}
+
 /// 任意线程可调：请求浮层显示/隐藏。主线程立刻唤醒并应用（15ms timer 兜底）。
 pub fn request_overlay(req: OverlayRequest) {
     *PENDING_REQUEST.lock().unwrap() = Some(req);
@@ -311,11 +323,13 @@ pub fn poll_pending_overlay() {
             OverlayRequest::Hide => {
                 if slot.as_ref().is_some_and(|o| o.is_editing()) {
                     log::debug!("overlay: Hide suppressed while in Editing mode");
+                    HIDE_DONE_SEQ.fetch_add(1, Ordering::Release);
                     return;
                 }
                 if slot.take().is_some() {
                     log::info!("overlay hidden (destroyed)");
                 }
+                HIDE_DONE_SEQ.fetch_add(1, Ordering::Release);
             }
             OverlayRequest::RestoreAndHide => {
                 if let Some(overlay) = slot.as_mut() {
@@ -324,6 +338,7 @@ pub fn poll_pending_overlay() {
                 if slot.take().is_some() {
                     log::info!("overlay restored & hidden");
                 }
+                HIDE_DONE_SEQ.fetch_add(1, Ordering::Release);
             }
             OverlayRequest::ShowStreamingText { .. }
                 if slot.as_ref().is_some_and(|o| o.is_editing()) =>
@@ -2318,8 +2333,16 @@ mod tests {
             Some(OverlayRequest::Hide),
             "Show→Hide 连发，槽内必须只剩 Hide（last wins），Show 不得残留"
         );
+        let hide_before = overlay_hide_seq();
         poll_pending_overlay();
         assert!(PENDING_REQUEST.lock().unwrap().is_none(), "poll 后槽应排空");
+        assert!(
+            overlay_hide_seq() > hide_before,
+            "Hide 执行后 overlay_hide_seq 必须递增以唤醒注入线程"
+        );
+        let suppressed_before = overlay_hide_seq();
+        ack_overlay_hide_suppressed();
+        assert_eq!(overlay_hide_seq(), suppressed_before + 1);
 
         request_overlay(OverlayRequest::Hide);
         request_overlay(OverlayRequest::Show);

@@ -100,8 +100,9 @@ pub use macos::{
 // 仿 tray 模式单独导出；poll_pending_overlay 走 event_loop 内部路径不导出。
 #[cfg(target_os = "macos")]
 pub use macos::{
-    init_overlay_events, init_overlay_levels, is_overlay_editing_active, request_overlay,
-    shutdown_overlay, MacOverlayUiEvent, OverlayRequest,
+    ack_overlay_hide_suppressed, init_overlay_events, init_overlay_levels,
+    is_overlay_editing_active, overlay_hide_seq, request_overlay, shutdown_overlay,
+    MacOverlayUiEvent, OverlayRequest,
 };
 
 use std::sync::{Arc, RwLock};
