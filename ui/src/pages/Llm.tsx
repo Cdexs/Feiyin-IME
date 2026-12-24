@@ -7,13 +7,13 @@ import ShortcutSetting from '../components/ShortcutSetting';
 type ServerLlm = 'checking' | 'configured' | 'unconfigured' | 'unknown';
 
 /**
- * FLASH-P3-C：「启用输出优化」开关的门槛。
- * - 连 flashasr（feiyin_server）：大模型在服务端统一配置 ⇒ 不要求本机填 Key / 通过测试；
- * - 直连阿里：维持现有门槛（接口地址 / 密钥 / 模型齐全且通过连接测试）。
- * 与主程序快捷方式 `AppConfig::apply_shortcut(LlmToggle)` 同一规则。
+ * 「启用LLM输出优化」开关门槛：
+ * - 连 FlashASR（feiyin_server）：必须确认后端已配置/开启 LLM 输出优化（serverLlm === 'configured'）；
+ * - 其它第三方 ASR 模型（如 fun_asr_realtime）：检查本机接口地址 / 密钥 / 模型齐全且通过连接测试。
+ * 与主程序快捷方式 `AppConfig::apply_shortcut_with_server_llm(LlmToggle, _)` 同一规则。
  */
-export function llmCanEnable(asrModel: string, llm: any): boolean {
-  if (asrModel === 'feiyin_server') return true;
+export function llmCanEnable(asrModel: string, llm: any, serverLlm?: ServerLlm): boolean {
+  if (asrModel === 'feiyin_server') return serverLlm === 'configured';
   return (llm.connectivity_verified === true) &&
     (llm.api_url || '').trim().length > 0 &&
     (llm.api_key || '').trim().length > 0 &&
@@ -47,11 +47,11 @@ const LlmPage: React.FC<Props> = ({ config, updateConfig }) => {
     });
   };
 
-  // FLASH-P3-C：连 flashasr 时本机 API 配置不参与（缺省档位同语音页 = 新装默认 feiyin_server）。
+  // 连 flashasr 时本机 API 配置不参与（缺省档位同语音页 = 新装默认 feiyin_server）。
   const asrModel = config.audio?.asr_model ?? 'feiyin_server';
   const viaServer = asrModel === 'feiyin_server';
-  const canEnable = llmCanEnable(asrModel, llm);
   const [serverLlm, setServerLlm] = useState<ServerLlm>('checking');
+  const canEnable = llmCanEnable(asrModel, llm, serverLlm);
   // 连 flashasr 时 API 配置卡默认收起（点「展开配置」仍可编辑，供以后切回直连阿里用）。
   const [apiExpanded, setApiExpanded] = useState(false);
 
@@ -128,12 +128,13 @@ const LlmPage: React.FC<Props> = ({ config, updateConfig }) => {
           </label>
           <ShortcutSetting config={config} updateConfig={updateConfig} action="llm_toggle" />
         </div>
-        {!canEnable && (
+        {!viaServer && !canEnable && (
           <p className="form-hint" style={{ color: 'var(--brand-primary)', marginTop: '4px', paddingLeft: '8px' }}>{gateHintText}</p>
         )}
-        {/* FLASH-P3-C：连 flashasr ⇒ 显示服务端大模型状态（未配置 ⇒ 开了也会跳过） */}
+        {/* 连 FlashASR ⇒ 始终提示能力由后端提供；未配置/未开启时提示检查配置并阻止开启 */}
         {viaServer && (
-          <div style={{ marginTop: '8px', paddingLeft: '8px' }}>
+          <div style={{ marginTop: '4px', paddingLeft: '8px' }}>
+            <p className="form-hint" style={{ marginBottom: '6px' }}>{t.llm_server_llm_mode_hint}</p>
             <div
               className={`llm-status-bar ${serverLlm === 'configured' ? 'success' : serverLlm === 'unconfigured' ? 'failed' : ''}`}
             >

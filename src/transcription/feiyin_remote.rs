@@ -47,6 +47,8 @@ pub struct FlashOptions {
     pub chinese_script: &'static str,
     /// 去句末标点。
     pub strip_trailing: bool,
+    /// flashasr API.md v1.5.0: 启用增强结巴 / 口水 / 重复词优化（false 或缺省回落既有保守规则）。
+    pub enhanced_disfluency: bool,
     /// 场景（`{kind, style_hint, multiline_safe}`）；场景感知关 ⇒ `None` 不传。窗口标题 / 程序名不传。
     pub scene: Option<serde_json::Value>,
     /// 设置里开了翻译功能（翻译热键可用）。
@@ -74,6 +76,7 @@ pub fn run_task_ext(p: &RemotePairing, o: &FlashOptions) -> serde_json::Value {
         "device_name": p.effective_device_name(),
         "output_optimization_enabled": o.optimize,
         "strip_trailing_punct": o.strip_trailing,
+        "enhanced_disfluency": o.enhanced_disfluency,
         "chinese_script": o.chinese_script,
         "word_times": false,
     });
@@ -205,6 +208,7 @@ mod tests {
             optimize: true,
             chinese_script: "traditional",
             strip_trailing: true,
+            enhanced_disfluency: true,
             scene: None,
             translation_enabled: true,
             translate_flag: Some(Arc::clone(&flag)),
@@ -215,6 +219,7 @@ mod tests {
         assert_eq!(v["device_name"], "书房");
         assert_eq!(v["output_optimization_enabled"], true);
         assert_eq!(v["strip_trailing_punct"], true);
+        assert_eq!(v["enhanced_disfluency"], true);
         assert_eq!(v["chinese_script"], "traditional");
         assert_eq!(v["word_times"], false);
         assert!(v.get("scene").is_none(), "场景感知关 ⇒ 不传");

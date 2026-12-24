@@ -7564,9 +7564,30 @@ fn shortcut_overlay_busy(is_recording: &AtomicBool) -> bool {
         || OVERLAY_EDITING.load(Ordering::Acquire)
 }
 
-/// SC-LLM-485 / SC-PUNCT-486：快捷方式切换开关 —— 与设置界面点开关同一规则（`AppConfig::apply_shortcut`），
-/// 写回 config.toml（配置监视会重载；设置界面若开着会跟随刷新），再按状态弹提示窗
-/// （Gavin「识别输出优化已启用 or 识别输出优化已关闭」）。会话中先挂起提示，结束后补弹。
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn probe_server_llm_configured() -> Option<bool> {
+    let pairing = crate::asr_shared::remote::RemotePairing::load_for_use();
+    if !pairing.is_paired() {
+        return Some(false);
+    }
+    match crate::asr_shared::ws_rpc::check_status_with_protocol(
+        &pairing,
+        std::time::Duration::from_millis(1500),
+    ) {
+        Ok((status, _)) => Some(status.llm_configured),
+        Err(e) => {
+            log::warn!(
+                "[SC-485] failed to probe flashasr LLM status: {}",
+                e.ui_code()
+            );
+            None
+        }
+    }
+}
+
+/// SC-LLM-485 / SC-PUNCT-486：快捷方式切换开关 —— 与设置界面点开关同一规则，
+/// 写回 config.toml（配置监视会重载；设置界面若开着会跟随刷新），再按状态弹提示窗。
+/// 连 FlashASR（`feiyin_server`）且当前未开启时，先在写锁外探测服务端 `llm_configured`。
 #[cfg(target_os = "windows")]
 fn handle_shortcut_event(
     action: config::ShortcutAction,
@@ -7574,25 +7595,38 @@ fn handle_shortcut_event(
     overlay_handle: &OverlayThreadHandle,
     is_recording: &AtomicBool,
 ) {
-    let (outcome, ui_language, save_result) = {
+    let server_llm = {
+        let cfg = clone_runtime_config(runtime_config);
+        if action == config::ShortcutAction::LlmToggle
+            && !cfg.llm.enabled
+            && cfg.audio.asr_model == "feiyin_server"
+        {
+            probe_server_llm_configured()
+        } else {
+            None
+        }
+    };
+    let (outcome, ui_language, is_feiyin_server, save_result) = {
         let mut cfg = match runtime_config.write() {
             Ok(cfg) => cfg,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let outcome = cfg.apply_shortcut(action);
+        let is_feiyin_server = cfg.audio.asr_model == "feiyin_server";
+        let outcome = cfg.apply_shortcut_with_server_llm(action, server_llm);
         let save_result = if outcome == config::ShortcutOutcome::Blocked {
             Ok(())
         } else {
             cfg.save()
         };
-        (outcome, cfg.ui_language, save_result)
+        (outcome, cfg.ui_language, is_feiyin_server, save_result)
     };
     log::info!("[SC-485] shortcut {:?} -> {:?}", action, outcome);
     if let Err(e) = save_result {
         // 内存里已切换（本次运行即生效）；落盘失败只影响重启后的状态。
         log::warn!("[SC-485] failed to persist shortcut toggle: {}", e);
     }
-    let message = shortcut_info_text(action, outcome, ui_language).to_string();
+    let message =
+        shortcut_info_text_for_asr(action, outcome, ui_language, is_feiyin_server).to_string();
     let is_error = outcome == config::ShortcutOutcome::Blocked;
     if shortcut_overlay_busy(is_recording) {
         if let Ok(mut pending) = PENDING_SHORTCUT_INFO.lock() {
@@ -7610,9 +7644,19 @@ fn shortcut_info_text(
     outcome: config::ShortcutOutcome,
     ui_language: config::UiLanguage,
 ) -> &'static str {
+    shortcut_info_text_for_asr(action, outcome, ui_language, false)
+}
+
+fn shortcut_info_text_for_asr(
+    action: config::ShortcutAction,
+    outcome: config::ShortcutOutcome,
+    ui_language: config::UiLanguage,
+    is_feiyin_server: bool,
+) -> &'static str {
     use config::{ChineseScript, ShortcutAction as A, ShortcutOutcome as O};
     let s = i18n::get(ui_language);
     match (action, outcome) {
+        (A::LlmToggle, O::Blocked) if is_feiyin_server => s.shortcut_llm_server_blocked,
         (_, O::Blocked) => s.shortcut_llm_blocked,
         (_, O::Switched(ChineseScript::Simplified)) => s.shortcut_script_simplified,
         (_, O::Switched(ChineseScript::Traditional)) => s.shortcut_script_traditional,
@@ -7620,6 +7664,8 @@ fn shortcut_info_text(
         (A::LlmToggle, O::Disabled) => s.shortcut_llm_off,
         (A::StripTrailingToggle, O::Enabled) => s.shortcut_strip_on,
         (A::StripTrailingToggle, O::Disabled) => s.shortcut_strip_off,
+        (A::EnhancedDisfluencyToggle, O::Enabled) => s.shortcut_disfluency_on,
+        (A::EnhancedDisfluencyToggle, O::Disabled) => s.shortcut_disfluency_off,
         // 中文输出只产出 Switched（apply_shortcut 保证）；兜底按当前语义给「已切换」。
         (A::ChineseScriptToggle, O::Enabled) => s.shortcut_script_traditional,
         (A::ChineseScriptToggle, O::Disabled) => s.shortcut_script_simplified,
@@ -7701,24 +7747,37 @@ fn handle_shortcut_event_macos(
     runtime_config: &Arc<RwLock<AppConfig>>,
     is_recording: &AtomicBool,
 ) {
-    let (outcome, ui_language, save_result) = {
+    let server_llm = {
+        let cfg = clone_runtime_config(runtime_config);
+        if action == config::ShortcutAction::LlmToggle
+            && !cfg.llm.enabled
+            && cfg.audio.asr_model == "feiyin_server"
+        {
+            probe_server_llm_configured()
+        } else {
+            None
+        }
+    };
+    let (outcome, ui_language, is_feiyin_server, save_result) = {
         let mut cfg = match runtime_config.write() {
             Ok(cfg) => cfg,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let outcome = cfg.apply_shortcut(action);
+        let is_feiyin_server = cfg.audio.asr_model == "feiyin_server";
+        let outcome = cfg.apply_shortcut_with_server_llm(action, server_llm);
         let save_result = if outcome == config::ShortcutOutcome::Blocked {
             Ok(())
         } else {
             cfg.save()
         };
-        (outcome, cfg.ui_language, save_result)
+        (outcome, cfg.ui_language, is_feiyin_server, save_result)
     };
     log::info!("[SC-485] macOS shortcut {:?} -> {:?}", action, outcome);
     if let Err(e) = save_result {
         log::warn!("[SC-485] macOS failed to persist shortcut toggle: {}", e);
     }
-    let message = shortcut_info_text(action, outcome, ui_language).to_string();
+    let message =
+        shortcut_info_text_for_asr(action, outcome, ui_language, is_feiyin_server).to_string();
     let is_error = outcome == config::ShortcutOutcome::Blocked;
     if shortcut_overlay_busy(is_recording) {
         if let Ok(mut pending) = PENDING_SHORTCUT_INFO.lock() {
@@ -9898,6 +9957,7 @@ fn flash_options(
             config::ChineseScript::Simplified => "simplified",
         },
         strip_trailing: config.punctuation.strip_trailing,
+        enhanced_disfluency: config.punctuation.enhanced_disfluency,
         scene: config.scene.enabled.then(|| {
             transcription::feiyin_remote::scene_param(&capture_pipeline_scene(config, target_hwnd))
         }),
@@ -15218,6 +15278,18 @@ mod sc489_tests {
         assert_eq!(
             shortcut_info_text(A::LlmToggle, O::Enabled, UiLanguage::TraditionalChinese),
             "輸出優化已啟用"
+        );
+        assert_eq!(
+            super::shortcut_info_text_for_asr(A::LlmToggle, O::Blocked, UiLanguage::Chinese, true),
+            "FlashASR服务未配置或开启LLM输出优化功能，请检查服务配置"
+        );
+        assert_eq!(
+            shortcut_info_text(A::EnhancedDisfluencyToggle, O::Enabled, UiLanguage::Chinese),
+            "增强结巴重复词优化已启用"
+        );
+        assert_eq!(
+            shortcut_info_text(A::EnhancedDisfluencyToggle, O::Disabled, UiLanguage::Chinese),
+            "增强结巴重复词优化已关闭"
         );
     }
 }

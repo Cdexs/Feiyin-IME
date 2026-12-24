@@ -42,3 +42,4 @@ target_language = "English"
 
 [punctuation]
 enabled = true
+enhanced_disfluency = false

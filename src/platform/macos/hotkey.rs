@@ -997,6 +997,11 @@ mod keyboard_events_tests {
                 modifier_vk: VK_RWIN,
                 mac_keycode: KeyCode::ANSI_3,
             },
+            ResolvedShortcut {
+                action: ShortcutAction::EnhancedDisfluencyToggle,
+                modifier_vk: VK_RCONTROL,
+                mac_keycode: KeyCode::ANSI_4,
+            },
         ];
 
         let rctrl = ModState {
@@ -1007,12 +1012,17 @@ mod keyboard_events_tests {
             match_shortcut(KeyCode::ANSI_1, rctrl, &shortcuts),
             Some(ShortcutAction::LlmToggle)
         );
-        // 左 Ctrl+1 不能误触发 右 Ctrl+1
+        assert_eq!(
+            match_shortcut(KeyCode::ANSI_4, rctrl, &shortcuts),
+            Some(ShortcutAction::EnhancedDisfluencyToggle)
+        );
+        // 左 Ctrl+1 / 左 Ctrl+4 不能误触发 右 Ctrl+1 / 右 Ctrl+4
         let lctrl = ModState {
             lctrl: true,
             ..Default::default()
         };
         assert_eq!(match_shortcut(KeyCode::ANSI_1, lctrl, &shortcuts), None);
+        assert_eq!(match_shortcut(KeyCode::ANSI_4, lctrl, &shortcuts), None);
 
         // 左 Command+2 / 右 Command+3 精确分左右
         let lcmd = ModState {

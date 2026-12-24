@@ -35,12 +35,13 @@ function makeConfig(overrides: Record<string, any> = {}) {
 
 function renderSetting(config: any, action: ShortcutAction = "llm_toggle") {
   const updateConfig = vi.fn();
-  render(<ShortcutSetting config={config} updateConfig={updateConfig} action={action} />);
-  return { updateConfig };
+  const view = render(<ShortcutSetting config={config} updateConfig={updateConfig} action={action} />);
+  return { updateConfig, ...view };
 }
 
 function openDialog() {
-  fireEvent.click(screen.getByRole("button", { name: zhHans.shortcut_link }));
+  const link = document.querySelector(".shortcut-inline .shortcut-link") as HTMLElement;
+  fireEvent.click(link);
   return screen.getByRole("dialog");
 }
 
@@ -59,16 +60,21 @@ const saveButton = (dialog: HTMLElement) => within(dialog).getByRole("button", {
 describe("ShortcutSetting — 行内显示", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("SC-UI-001: 无 shortcuts 段时显示默认「（快捷方式: 右Ctrl+1）」，快捷方式是可点链接", () => {
+  it("SC-UI-001: 无 shortcuts 段时显示默认「（右Ctrl+1）」，下划线链接直接在快捷键文字上", () => {
     renderSetting(makeConfig());
-    const link = screen.getByRole("button", { name: "快捷方式" });
+    const link = screen.getByRole("button", { name: "右Ctrl+1" });
+    expect(link.className).toContain("shortcut-link");
     const inline = link.closest(".shortcut-inline") as HTMLElement;
-    expect(inline).toHaveTextContent("（快捷方式: 右Ctrl+1）");
+    expect(inline).toHaveTextContent("（右Ctrl+1）");
+    expect(inline).not.toHaveTextContent("快捷方式");
   });
 
-  it("SC-UI-002: 句尾开关默认 右Ctrl+2；自定义值按 左/右 Ctrl/Alt 显示", () => {
-    renderSetting(makeConfig(), "strip_trailing_toggle");
-    expect(screen.getByText("右Ctrl+2")).toBeInTheDocument();
+  it("SC-UI-002: 句尾开关默认 右Ctrl+2；增强结巴开关默认 右Ctrl+4", () => {
+    const { unmount } = renderSetting(makeConfig(), "strip_trailing_toggle");
+    expect(screen.getByRole("button", { name: "右Ctrl+2" })).toBeInTheDocument();
+    unmount();
+    renderSetting(makeConfig(), "enhanced_disfluency_toggle");
+    expect(screen.getByRole("button", { name: "右Ctrl+4" })).toBeInTheDocument();
   });
 
   it("SC-UI-003: 配置里的快捷方式与录音热键冲突 → 行内红字提示不可用", () => {
@@ -106,6 +112,7 @@ describe("ShortcutSetting — 设置对话框", () => {
           llm_toggle: { modifier: 0xa2, key: 0x35 },
           strip_trailing_toggle: { modifier: 0xa3, key: 0x32 },
           chinese_script_toggle: { modifier: 0xa3, key: 0x33 },
+          enhanced_disfluency_toggle: { modifier: 0xa3, key: 0x34 },
         },
       })
     );
@@ -234,12 +241,12 @@ describe("ShortcutSetting — 与主程序同一判据", () => {
 describe("LlmPage — 快捷方式集成", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("SC-UI-040: 启用输出优化开关后显示快捷方式；点链接只开对话框、不拨动开关", () => {
+  it("SC-UI-040: 启用LLM输出优化开关后显示快捷方式；点链接只开对话框、不拨动开关", () => {
     const updateConfig = vi.fn();
     render(<LlmPage config={makeConfig()} updateConfig={updateConfig} />);
-    const checkbox = screen.getByRole("checkbox", { name: /启用输出优化/ });
+    const checkbox = screen.getByRole("checkbox", { name: /启用LLM输出优化/ });
     expect(checkbox).not.toBeChecked();
-    fireEvent.click(screen.getByRole("button", { name: "快捷方式" }));
+    fireEvent.click(screen.getByRole("button", { name: "右Ctrl+1" }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(updateConfig).not.toHaveBeenCalled();
     expect(checkbox).not.toBeChecked();
@@ -262,12 +269,12 @@ describe("ShortcutSetting — 中文输出快捷方式 + 合规检查（SC-SCRIP
 
   it("SC-UI-050: 中文输出默认 右Ctrl+3；对话框点名功能「中文输出」", () => {
     renderSetting(makeConfig(), "chinese_script_toggle");
-    expect(screen.getByText("右Ctrl+3")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "右Ctrl+3" })).toBeInTheDocument();
     const dialog = openDialog();
     expect(within(dialog).getByText(zhHans.voice_chinese_output)).toBeInTheDocument();
   });
 
-  it("SC-UI-051: 录成别的开关已用的组合 → 红字点名对方（三个之间互查）", () => {
+  it("SC-UI-051: 录成别的开关已用的组合 → 红字点名对方（四个之间互查）", () => {
     renderSetting(makeConfig(), "llm_toggle");
     const dialog = openDialog();
     const box = startCapture(dialog);
@@ -279,10 +286,18 @@ describe("ShortcutSetting — 中文输出快捷方式 + 合规检查（SC-SCRIP
 
   it("SC-UI-052: 重复时只有排在前面的生效（镜像 Rust ShortcutAction::ALL 顺序）", () => {
     const same = { modifier: 0xa3, key: 0x31 };
-    const all = makeConfig({ shortcuts: { llm_toggle: same, strip_trailing_toggle: same, chinese_script_toggle: same } });
+    const all = makeConfig({
+      shortcuts: {
+        llm_toggle: same,
+        strip_trailing_toggle: same,
+        chinese_script_toggle: same,
+        enhanced_disfluency_toggle: same,
+      },
+    });
     expect(shortcutInactive(all, "llm_toggle")).toBe(false);
     expect(shortcutInactive(all, "strip_trailing_toggle")).toBe(true);
     expect(shortcutInactive(all, "chinese_script_toggle")).toBe(true);
+    expect(shortcutInactive(all, "enhanced_disfluency_toggle")).toBe(true);
     // 句尾那个未设置 ⇒ 中文输出只和输出优化比
     const mid = makeConfig({
       shortcuts: { llm_toggle: { modifier: 0xa3, key: 0x31 }, strip_trailing_toggle: { modifier: 0, key: 0 }, chinese_script_toggle: { modifier: 0xa3, key: 0x32 } },
@@ -306,7 +321,7 @@ describe("ShortcutSetting — 中文输出快捷方式 + 合规检查（SC-SCRIP
     expect(saveButton(dialog)).not.toBeDisabled();
   });
 
-  it("SC-UI-054: 保存写回 shortcuts.chinese_script_toggle，其余两项补默认", () => {
+  it("SC-UI-054: 保存写回 shortcuts.chinese_script_toggle，其余三项补默认", () => {
     const { updateConfig } = renderSetting(makeConfig(), "chinese_script_toggle");
     const dialog = openDialog();
     const box = startCapture(dialog);
@@ -317,6 +332,7 @@ describe("ShortcutSetting — 中文输出快捷方式 + 合规检查（SC-SCRIP
     expect(saved.shortcuts.chinese_script_toggle).toEqual({ modifier: 0xa4, key: 0x54 });
     expect(saved.shortcuts.llm_toggle).toEqual({ modifier: 0xa3, key: 0x31 });
     expect(saved.shortcuts.strip_trailing_toggle).toEqual({ modifier: 0xa3, key: 0x32 });
+    expect(saved.shortcuts.enhanced_disfluency_toggle).toEqual({ modifier: 0xa3, key: 0x34 });
   });
 
   it("SC-UI-060-MAC: macOS 保留 右Ctrl+1 兼容的同时支持录制 左/右 Command + 字母/数字及 0x0008 冲突校验", () => {
@@ -324,7 +340,7 @@ describe("ShortcutSetting — 中文输出快捷方式 + 合规检查（SC-SCRIP
     try {
       const { updateConfig } = renderSetting(makeConfig(), "llm_toggle");
       // 默认 右Ctrl+1 依然显示兼容
-      expect(screen.getByText("右Ctrl+1")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "右Ctrl+1" })).toBeInTheDocument();
       const dialog = openDialog();
       expect(within(dialog).getByText(zhHans.shortcut_rule_hint_mac)).toBeInTheDocument();
       const box = startCapture(dialog);

@@ -51,12 +51,12 @@ function checkRows(expectedRows: number) {
 }
 
 describe("browser: shortcut text aligns with its label (SC-ALIGN-490)", () => {
-  it("Voice page: 句尾不显示标点符号 / 中文输出 两行", () => {
+  it("Voice page: 句尾不显示标点符号 / 增强结巴重复词优化 / 中文输出 三行", () => {
     render(<VoicePage config={config} updateConfig={() => {}} />);
-    checkRows(2);
+    checkRows(3);
   });
 
-  it("Llm page: 启用输出优化 一行", () => {
+  it("Llm page: 启用LLM输出优化 一行", () => {
     render(<LlmPage config={config} updateConfig={() => {}} />);
     checkRows(1);
   });

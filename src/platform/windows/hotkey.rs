@@ -1886,12 +1886,15 @@ mod sc485_tests {
 
     #[test]
     fn third_slot_is_chinese_script_toggle() {
-        // SC-SCRIPT-489：槽位数跟随 ShortcutAction::ALL，第三个槽 = 中文输出切换
-        assert_eq!(SC_COUNT, 3);
+        // SC-SCRIPT-489：槽位数跟随 ShortcutAction::ALL，第三个槽 = 中文输出切换，第四个槽 = 增强结巴重复词优化
+        assert_eq!(SC_COUNT, 4);
         assert_eq!(SC_ACTIONS[2], ShortcutAction::ChineseScriptToggle);
-        let packed = [RCTRL_1, RCTRL_2, (0xA3 << 8) | 0x33];
+        assert_eq!(SC_ACTIONS[3], ShortcutAction::EnhancedDisfluencyToggle);
+        let packed = [RCTRL_1, RCTRL_2, (0xA3 << 8) | 0x33, (0xA3 << 8) | 0x34];
         let rctrl = mods(false, true, false, false);
         let idx = match_shortcut(0x33, rctrl, &packed).expect("右Ctrl+3");
         assert_eq!(SC_ACTIONS[idx], ShortcutAction::ChineseScriptToggle);
+        let idx4 = match_shortcut(0x34, rctrl, &packed).expect("右Ctrl+4");
+        assert_eq!(SC_ACTIONS[idx4], ShortcutAction::EnhancedDisfluencyToggle);
     }
 }

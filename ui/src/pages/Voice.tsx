@@ -275,7 +275,23 @@ const loadDevices = async () => {
             </label>
             <ShortcutSetting config={config} updateConfig={updateConfig} action="strip_trailing_toggle" />
           </div>
-          <p className="form-hint" style={{ marginBottom: '12px' }}>{t.voice_strip_trailing_punct_hint}</p>
+          {/* flashasr API.md v1.5.0: 增强结巴重复词优化（默认关，绑 punctuation.enhanced_disfluency） */}
+          <div className="toggle-row" style={{ marginBottom: '4px' }}>
+            <label className="toggle-switch" style={{ border: 'none', boxShadow: 'none', padding: '8px 0', marginBottom: 0 }}>
+              <input
+                type="checkbox"
+                checked={config.punctuation?.enhanced_disfluency ?? false}
+                onChange={(e) => updateConfig({
+                  ...config,
+                  punctuation: { ...config.punctuation, enhanced_disfluency: e.target.checked }
+                })}
+                className="toggle-input"
+              />
+              <span className="toggle-track"></span>
+              <span className="toggle-label">{t.voice_enhanced_disfluency}</span>
+            </label>
+            <ShortcutSetting config={config} updateConfig={updateConfig} action="enhanced_disfluency_toggle" />
+          </div>
           <div className="form-group" style={{ marginTop: '16px' }}>
             {/* SC-SCRIPT-489：「中文输出」后接快捷方式（按下在简体 / 繁体之间切换） */}
             <div className="toggle-row" style={{ marginBottom: '4px' }}>

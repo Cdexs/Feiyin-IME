@@ -287,6 +287,10 @@ pub struct PunctuationConfig {
     /// silently drops the field (Tauri deserializes into this struct and re-serializes).
     #[serde(default)]
     pub strip_trailing: bool,
+    /// flashasr API.md v1.5.0: mirrors `src/config/mod.rs` so the UI save path
+    /// preserves `parameters.feiyin.enhanced_disfluency`.
+    #[serde(default)]
+    pub enhanced_disfluency: bool,
 }
 
 impl Default for PunctuationConfig {
@@ -294,6 +298,7 @@ impl Default for PunctuationConfig {
         Self {
             enabled: true,
             strip_trailing: false,
+            enhanced_disfluency: false,
         }
     }
 }
@@ -328,11 +333,12 @@ pub struct ShortcutBinding {
     pub key: u32,
 }
 
-/// Defaults (modifier, key): 右Ctrl+1 / 右Ctrl+2 / 右Ctrl+3 — same values as the main config
+/// Defaults (modifier, key): 右Ctrl+1 / 右Ctrl+2 / 右Ctrl+3 / 右Ctrl+4 — same values as the main config
 /// (`src/config/mod.rs` guard `settings_ui_mirror_uses_same_defaults` greps these lines).
 pub const DEFAULT_LLM_TOGGLE_SHORTCUT: (u32, u32) = (0xA3, 0x31);
 pub const DEFAULT_STRIP_TRAILING_SHORTCUT: (u32, u32) = (0xA3, 0x32);
 pub const DEFAULT_CHINESE_SCRIPT_SHORTCUT: (u32, u32) = (0xA3, 0x33);
+pub const DEFAULT_ENHANCED_DISFLUENCY_SHORTCUT: (u32, u32) = (0xA3, 0x34);
 
 fn default_llm_toggle_shortcut() -> ShortcutBinding {
     let (modifier, key) = DEFAULT_LLM_TOGGLE_SHORTCUT;
@@ -349,6 +355,11 @@ fn default_chinese_script_shortcut() -> ShortcutBinding {
     ShortcutBinding { modifier, key }
 }
 
+fn default_enhanced_disfluency_shortcut() -> ShortcutBinding {
+    let (modifier, key) = DEFAULT_ENHANCED_DISFLUENCY_SHORTCUT;
+    ShortcutBinding { modifier, key }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShortcutsConfig {
     #[serde(default = "default_llm_toggle_shortcut")]
@@ -358,6 +369,9 @@ pub struct ShortcutsConfig {
     /// SC-SCRIPT-489: 中文输出 简体 ↔ 繁体（0.9.6 首包配置无此项 ⇒ 默认）。
     #[serde(default = "default_chinese_script_shortcut")]
     pub chinese_script_toggle: ShortcutBinding,
+    /// flashasr API.md v1.5.0: 增强结巴重复词优化（旧配置无此项 ⇒ 默认 右Ctrl+4）。
+    #[serde(default = "default_enhanced_disfluency_shortcut")]
+    pub enhanced_disfluency_toggle: ShortcutBinding,
 }
 
 impl Default for ShortcutsConfig {
@@ -366,6 +380,7 @@ impl Default for ShortcutsConfig {
             llm_toggle: default_llm_toggle_shortcut(),
             strip_trailing_toggle: default_strip_trailing_shortcut(),
             chinese_script_toggle: default_chinese_script_shortcut(),
+            enhanced_disfluency_toggle: default_enhanced_disfluency_shortcut(),
         }
     }
 }

@@ -23,6 +23,7 @@ export const zhHans = {
   voice_auto_punctuation: '自动补全标点符号',
   voice_strip_trailing_punct: '句尾不显示标点符号',
   voice_strip_trailing_punct_hint: '每次识别的最终文字都会去掉末尾标点（翻译模式同样生效）。',
+  voice_enhanced_disfluency: '增强结巴重复词优化',
   voice_chinese_output: '中文输出',
   voice_simplified: '简体',
   voice_traditional: '繁体',
@@ -38,7 +39,7 @@ export const zhHans = {
   voice_qwen3_test_failed: '✗ 连接失败',
   voice_qwen3_empty_key_hint: '请先填写 Qwen3 API Key 再使用在线语音识别。',
   llm_title: '输出优化设置',
-  llm_enable: '启用输出优化',
+  llm_enable: '启用LLM输出优化',
   llm_enable_hint: '开启后用 AI 优化识别输出的文本',
   // UI-LLMHINT-226: 标签补建议模型与参数格式指引（组件零改动，只换取值）
   llm_api_config: 'API 配置（建议使用deepseek-flash模型，参数格式参考提供商文档）',
@@ -176,8 +177,8 @@ export const zhHans = {
   asr_net_wan: '外网',
   // ASR-SERVER-491 S8 / FLASH-P3-A：语音页「连识别服务」档位（识别服务 flashasr 可在本机或另一台电脑；本机「识别服务」页已删）
   // FLASH-P3-C：产品名统一为 flashasr（小写）
-  voice_asr_model_feiyin: 'flashasr 识别服务',
-  voice_asr_model_feiyin_desc: '连接 flashasr 识别服务进行识别（可装在本机或另一台电脑上），输入法本身不加载模型。本机装了 flashasr 可直接选用；连另一台电脑时，请在那台电脑的 flashasr 里添加本机为终端，再把连接码粘贴到下方。',
+  voice_asr_model_feiyin: 'FlashASR 语音服务',
+  voice_asr_model_feiyin_desc: '连接自托管的FlashASR服务，可自动识别连接本机部署服务',
   feiyin_tab_code: '粘贴连接码',
   feiyin_tab_manual: '手动输入',
   feiyin_code_placeholder: '在那台电脑 flashasr 管理界面「终端 → 添加终端」里复制连接码，粘贴到这里',
@@ -237,13 +238,14 @@ export const zhHans = {
   wizard_later: '稍后设置',
   // FLASH-P3-C：输出优化页 —— 连 flashasr 时由服务端大模型完成
   llm_server_mode_hint: '连识别服务时由识别服务的大模型完成，这里的配置只在直连阿里时使用。',
+  llm_server_llm_mode_hint: 'LLM输出优化能力由后端FlashASR服务提供',
   llm_api_show: '展开配置',
   llm_api_hide: '收起配置',
   llm_server_llm: '识别服务的大模型',
   llm_server_llm_checking: '检查中…',
   llm_server_llm_configured: '已配置',
   llm_server_llm_unconfigured: '未配置',
-  llm_server_llm_unconfigured_hint: '识别服务没有配置大模型，开了也会跳过。',
+  llm_server_llm_unconfigured_hint: 'FlashASR服务未配置或开启LLM输出优化功能，请检查服务配置',
   llm_server_llm_unknown: '暂时取不到识别服务的状态',
   // API.md v0.1.0：user_id、配对码、云端声纹清空、新版错误码与词库同步
   feiyin_code_label: '连接码',

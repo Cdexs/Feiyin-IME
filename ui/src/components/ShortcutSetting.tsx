@@ -15,15 +15,25 @@ export interface ShortcutBinding {
   key: number;
 }
 
-export type ShortcutAction = 'llm_toggle' | 'strip_trailing_toggle' | 'chinese_script_toggle';
+export type ShortcutAction =
+  | 'llm_toggle'
+  | 'strip_trailing_toggle'
+  | 'chinese_script_toggle'
+  | 'enhanced_disfluency_toggle';
 
 /** 顺序即重复时的优先级（与 Rust `ShortcutAction::ALL` 同序）。 */
-export const SHORTCUT_ACTIONS: ShortcutAction[] = ['llm_toggle', 'strip_trailing_toggle', 'chinese_script_toggle'];
+export const SHORTCUT_ACTIONS: ShortcutAction[] = [
+  'llm_toggle',
+  'strip_trailing_toggle',
+  'chinese_script_toggle',
+  'enhanced_disfluency_toggle',
+];
 
 export const DEFAULT_SHORTCUTS: Record<ShortcutAction, ShortcutBinding> = {
   llm_toggle: { modifier: 0xa3, key: 0x31 },
   strip_trailing_toggle: { modifier: 0xa3, key: 0x32 },
   chinese_script_toggle: { modifier: 0xa3, key: 0x33 },
+  enhanced_disfluency_toggle: { modifier: 0xa3, key: 0x34 },
 };
 
 export function isMacPlatform(): boolean {
@@ -125,6 +135,7 @@ export function actionLabel(action: ShortcutAction, t: T): string {
     case 'llm_toggle': return t.llm_enable;
     case 'strip_trailing_toggle': return t.voice_strip_trailing_punct;
     case 'chinese_script_toggle': return t.voice_chinese_output;
+    case 'enhanced_disfluency_toggle': return t.voice_enhanced_disfluency;
   }
 }
 
@@ -304,10 +315,8 @@ const ShortcutSetting: React.FC<Props> = ({ config, updateConfig, action }) => {
       <span className="shortcut-inline">
         {t.shortcut_open}
         <button type="button" className="shortcut-link" onClick={openDialog}>
-          {t.shortcut_link}
+          {shortcutDisplay(current, t)}
         </button>
-        {t.shortcut_colon}
-        <span className="shortcut-keys">{shortcutDisplay(current, t)}</span>
         {inactive && <span className="shortcut-inline-conflict">{t.shortcut_inline_conflict}</span>}
         {t.shortcut_close}
       </span>

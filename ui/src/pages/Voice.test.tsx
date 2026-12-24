@@ -73,8 +73,8 @@ describe('VoicePage - PUNCT-UI-001', () => {
       render(<VoicePage config={config} updateConfig={vi.fn()} />);
       await waitFor(() => {
         const checkboxes = screen.getAllByRole('checkbox');
-        // V091-PUNCT-TAIL-214: 识别输出区现有两个开关（自动补全标点 / 句尾不显示标点符号）
-        expect(checkboxes.length).toBe(2);
+        // 识别输出区现有三个开关（自动补全标点 / 句尾不显示标点符号 / 增强结巴重复词优化）
+        expect(checkboxes.length).toBe(3);
         const checkbox = checkboxes[0] as HTMLInputElement;
         expect(checkbox.checked).toBe(true);
       });
@@ -323,15 +323,15 @@ describe('VoicePage - PUNCT-UI-001', () => {
   // 刻意不做的：颜色、布局、圆角等渲染细节（属 Browser Mode 面，与验收标准 a 无关）。
   // ==========================================================================
   describe('V091-PUNCT-TAIL-214', () => {
-    it('PUNCT-214-UI-001: renders trailing-punctuation label + hint', async () => {
+    it('PUNCT-214-UI-001: renders trailing-punctuation label without removed hint', async () => {
       render(<VoicePage config={baseConfig} updateConfig={vi.fn()} />);
       await waitFor(() => {
         expect(
           screen.getByText(zhHans.voice_strip_trailing_punct as string)
         ).toBeInTheDocument();
         expect(
-          screen.getByText(zhHans.voice_strip_trailing_punct_hint as string)
-        ).toBeInTheDocument();
+          screen.queryByText(zhHans.voice_strip_trailing_punct_hint as string)
+        ).not.toBeInTheDocument();
       });
     });
 
@@ -340,9 +340,10 @@ describe('VoicePage - PUNCT-UI-001', () => {
       render(<VoicePage config={baseConfig} updateConfig={vi.fn()} />);
       await waitFor(() => {
         const boxes = screen.getAllByRole('checkbox') as HTMLInputElement[];
-        expect(boxes.length).toBe(2);
+        expect(boxes.length).toBe(3);
         expect(boxes[1].checked).toBe(false);
-        // 对照：自动补全标点默认开（缺字段回落 true），两条默认值互不牵连
+        expect(boxes[2].checked).toBe(false);
+        // 对照：自动补全标点默认开（缺字段回落 true），各开关默认值互不牵连
         expect(boxes[0].checked).toBe(true);
       });
     });
@@ -604,19 +605,40 @@ describe('VoicePage - 中文输出快捷方式（SC-SCRIPT-489）', () => {
     mockInvoke.mockImplementation(async () => null);
   });
 
-  it('SC-UI-055: 「中文输出」后显示快捷方式 右Ctrl+3；点链接只开对话框，不改简繁', async () => {
+  it('SC-UI-055: 「中文输出」后显示快捷方式 （右Ctrl+3）；点链接只开对话框，不改简繁', async () => {
     const updateConfig = vi.fn();
     render(<VoicePage config={config} updateConfig={updateConfig} />);
     const title = screen.getByText(zhHans.voice_chinese_output as string);
     const row = title.closest('.toggle-row') as HTMLElement;
     expect(row).toBeTruthy();
-    expect(row.textContent).toContain('右Ctrl+3');
-    const links = screen.getAllByRole('button', { name: zhHans.shortcut_link as string });
-    expect(links.length).toBe(2); // 句尾标点 + 中文输出
+    expect(row.textContent).toContain('（右Ctrl+3）');
+    expect(row.textContent).not.toContain('快捷方式');
+    const links = document.querySelectorAll('.shortcut-inline .shortcut-link');
+    expect(links.length).toBe(3); // 句尾标点 + 增强结巴重复词优化 + 中文输出
     fireEvent.click(row.querySelector('.shortcut-link') as HTMLElement);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     expect(updateConfig).not.toHaveBeenCalled();
     expect(screen.getByRole('radio', { name: zhHans.voice_simplified as string })).toBeChecked();
+  });
+
+  it('V150-UI-001: 「增强结巴重复词优化」位于句尾开关下方，默认 右Ctrl+4，点击写回 punctuation.enhanced_disfluency', async () => {
+    const updateConfig = vi.fn();
+    render(<VoicePage config={config} updateConfig={updateConfig} />);
+    expect(screen.getByText('FlashASR 语音服务')).toBeInTheDocument();
+    expect(screen.getByText('连接自托管的FlashASR服务，可自动识别连接本机部署服务')).toBeInTheDocument();
+    const label = screen.getByText(zhHans.voice_enhanced_disfluency as string);
+    const row = label.closest('.toggle-row') as HTMLElement;
+    expect(row).toBeTruthy();
+    expect(row.textContent).toContain('（右Ctrl+4）');
+    expect(row.textContent).not.toContain('快捷方式');
+    const checkbox = screen.getByRole('checkbox', { name: zhHans.voice_enhanced_disfluency as string });
+    expect(checkbox).not.toBeChecked();
+    fireEvent.click(checkbox);
+    expect(updateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        punctuation: expect.objectContaining({ enabled: true, strip_trailing: false, enhanced_disfluency: true }),
+      })
+    );
   });
 });
 

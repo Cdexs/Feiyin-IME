@@ -23,6 +23,7 @@ export const en = {
   voice_auto_punctuation: 'Auto-punctuation',
   voice_strip_trailing_punct: 'Hide trailing punctuation',
   voice_strip_trailing_punct_hint: 'Remove punctuation at the end of every recognized result (applies to translation mode too).',
+  voice_enhanced_disfluency: 'Enhanced disfluency optimization',
   voice_chinese_output: 'Chinese Output',
   voice_simplified: 'Simplified',
   voice_traditional: 'Traditional',
@@ -38,7 +39,7 @@ export const en = {
   voice_qwen3_test_failed: '✗ Connection Failed',
   voice_qwen3_empty_key_hint: 'Please enter a Qwen3 API Key before using online speech recognition.',
   llm_title: 'Output Optimization Settings',
-  llm_enable: 'Enable Output Optimization',
+  llm_enable: 'Enable LLM output optimization',
   llm_enable_hint: 'Use AI to refine the recognized text',
   // UI-LLMHINT-226: label now recommends the model + points at provider docs (no component change)
   llm_api_config:
@@ -176,8 +177,8 @@ export const en = {
   asr_net_wan: 'WAN',
   // ASR-SERVER-491 S8 / FLASH-P3-A: Voice page "Feiyin ASR service" model (flashasr on this or another computer; the local ASR Service page is removed)
   // FLASH-P3-C: product name is flashasr (lowercase)
-  voice_asr_model_feiyin: 'flashasr service',
-  voice_asr_model_feiyin_desc: 'Recognize with the flashasr service (installed on this or another computer); the input method itself loads no model. If flashasr is installed on this computer you can choose to use it; for another computer, add this computer as a device in its flashasr, then paste the connection code below.',
+  voice_asr_model_feiyin: 'FlashASR voice service',
+  voice_asr_model_feiyin_desc: 'Connect to a self-hosted FlashASR service; local deployments are detected automatically.',
   feiyin_tab_code: 'Paste connection code',
   feiyin_tab_manual: 'Enter manually',
   feiyin_code_placeholder: 'Copy the connection code from "Terminals → Add terminal" in flashasr on that computer and paste it here',
@@ -237,13 +238,14 @@ export const en = {
   wizard_later: 'Set up later',
   // FLASH-P3-C: Output optimization page — done by the service's LLM when connected to flashasr
   llm_server_mode_hint: "When connected to the recognition service, its LLM does the optimization; the settings here are only used with Alibaba Cloud (direct).",
+  llm_server_llm_mode_hint: 'LLM output optimization is provided by the backend FlashASR service.',
   llm_api_show: 'Show settings',
   llm_api_hide: 'Hide settings',
   llm_server_llm: "Recognition service's LLM",
   llm_server_llm_checking: 'Checking…',
   llm_server_llm_configured: 'Configured',
   llm_server_llm_unconfigured: 'Not configured',
-  llm_server_llm_unconfigured_hint: 'The recognition service has no LLM configured, so optimization will be skipped even if enabled.',
+  llm_server_llm_unconfigured_hint: 'FlashASR service has not configured or enabled LLM output optimization. Please check the service configuration.',
   llm_server_llm_unknown: "Can't get the recognition service status right now",
   // API.md v0.1.0: user_id, pair_code, voiceprint reset, updated errors, and wordbook sync
   feiyin_code_label: 'Connection code',

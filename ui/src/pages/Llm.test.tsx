@@ -38,7 +38,7 @@ describe("LlmPage — gate validation", () => {
     const config = makeConfig({ llm: { connectivity_verified: false } });
     render(<LlmPage config={config} updateConfig={updateConfig} />);
 
-    const checkbox = screen.getByRole("checkbox", { name: /启用输出优化|Enable Output Optimization/ });
+    const checkbox = screen.getByRole("checkbox", { name: /启用LLM输出优化|Enable LLM output optimization/ });
     fireEvent.click(checkbox);
 
     expect(
@@ -53,7 +53,7 @@ describe("LlmPage — gate validation", () => {
     const config = makeConfig({ llm: { api_url: "" } });
     render(<LlmPage config={config} updateConfig={updateConfig} />);
 
-    const checkbox = screen.getByRole("checkbox", { name: /启用输出优化|Enable Output Optimization/ });
+    const checkbox = screen.getByRole("checkbox", { name: /启用LLM输出优化|Enable LLM output optimization/ });
     fireEvent.click(checkbox);
 
     expect(
@@ -68,7 +68,7 @@ describe("LlmPage — gate validation", () => {
     const updateConfig = vi.fn();
     render(<LlmPage config={config} updateConfig={updateConfig} />);
 
-    const checkbox = screen.getByRole("checkbox", { name: /启用输出优化|Enable Output Optimization/ });
+    const checkbox = screen.getByRole("checkbox", { name: /启用LLM输出优化|Enable LLM output optimization/ });
     fireEvent.click(checkbox);
 
     expect(updateConfig).toHaveBeenCalledWith(
@@ -88,7 +88,7 @@ describe("LlmPage — gate validation", () => {
     const updateConfig = vi.fn();
     render(<LlmPage config={config} updateConfig={updateConfig} />);
 
-    const checkbox = screen.getByRole("checkbox", { name: /启用输出优化|Enable Output Optimization/ });
+    const checkbox = screen.getByRole("checkbox", { name: /启用LLM输出优化|Enable LLM output optimization/ });
     expect(checkbox).toBeChecked();
     fireEvent.click(checkbox);
 
@@ -156,40 +156,58 @@ describe("LlmPage — i18n", () => {
   });
 });
 
-// FLASH-P3-C：输出优化页在两种连接方式下的门槛差异 + 服务端大模型状态。
-describe("LlmPage — 连 flashasr / 直连阿里", () => {
+// 输出优化页在两种连接方式下的门槛差异 + 服务端大模型状态。
+describe("LlmPage — 连 FlashASR / 直连阿里", () => {
   const GATE = "请先完整填写接口地址、接口密钥、模型名称，并通过连接测试。";
-  const flashConfig = () =>
+  const MODE_HINT = "LLM输出优化能力由后端FlashASR服务提供";
+  const UNCONFIG_HINT = "FlashASR服务未配置或开启LLM输出优化功能，请检查服务配置";
+  const flashConfig = (llmOverrides: Record<string, any> = {}) =>
     makeConfig({
       audio: { asr_model: "feiyin_server" },
-      llm: { api_url: "", api_key: "", model: "", connectivity_verified: false },
+      llm: { api_url: "", api_key: "", model: "", connectivity_verified: false, ...llmOverrides },
     });
 
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
   });
 
-  it("P3C-LLM-1: 连 flashasr 时本机未填 Key 也能开启，不显示本机门槛提示", async () => {
+  it("P3C-LLM-1: 连 FlashASR 且后端已配置 ⇒ 显示后端提供提示且可开启，不显示本机门槛提示", async () => {
     vi.mocked(invoke).mockResolvedValue({ llm_configured: true, net: "lan" });
     const updateConfig = vi.fn();
     render(<LlmPage config={flashConfig()} updateConfig={updateConfig} />);
+    expect(screen.getByText(MODE_HINT)).toBeInTheDocument();
     expect(screen.queryByText(GATE)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("checkbox", { name: /启用输出优化/ }));
+    expect(await screen.findByText(/识别服务的大模型：已配置/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: /启用LLM输出优化/ }));
     expect(updateConfig).toHaveBeenCalledWith(
       expect.objectContaining({ llm: expect.objectContaining({ enabled: true }) })
     );
-    expect(await screen.findByText(/识别服务的大模型：已配置/)).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith("asr_remote_status");
   });
 
-  it("P3C-LLM-2: 连 flashasr 且服务端没配大模型 ⇒ 显示未配置与「开了也会跳过」", async () => {
+  it("P3C-LLM-2: 连 FlashASR 且服务端未配置 ⇒ 显示提示并阻止开启", async () => {
     vi.mocked(invoke).mockResolvedValue({ llm_configured: false, net: "lan" });
-    render(<LlmPage config={flashConfig()} updateConfig={vi.fn()} />);
+    const updateConfig = vi.fn();
+    render(<LlmPage config={flashConfig()} updateConfig={updateConfig} />);
+    expect(screen.getByText(MODE_HINT)).toBeInTheDocument();
     expect(await screen.findByText(/识别服务的大模型：未配置/)).toBeInTheDocument();
-    expect(screen.getByText("识别服务没有配置大模型，开了也会跳过。")).toBeInTheDocument();
+    expect(screen.getByText(UNCONFIG_HINT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: /启用LLM输出优化/ }));
+    expect(updateConfig).not.toHaveBeenCalled();
   });
 
-  it("P3C-LLM-3: 连 flashasr 时 API 配置卡收起并说明，点「展开配置」才显示输入框", async () => {
+  it("P3C-LLM-2B: 连 FlashASR 且服务端未配置，但当前已开启 ⇒ 仍允许关闭", async () => {
+    vi.mocked(invoke).mockResolvedValue({ llm_configured: false, net: "lan" });
+    const updateConfig = vi.fn();
+    render(<LlmPage config={flashConfig({ enabled: true })} updateConfig={updateConfig} />);
+    expect(await screen.findByText(/识别服务的大模型：未配置/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: /启用LLM输出优化/ }));
+    expect(updateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ llm: expect.objectContaining({ enabled: false }) })
+    );
+  });
+
+  it("P3C-LLM-3: 连 FlashASR 时 API 配置卡收起并说明，点「展开配置」才显示输入框", async () => {
     vi.mocked(invoke).mockRejectedValue("unreachable");
     render(<LlmPage config={flashConfig()} updateConfig={vi.fn()} />);
     expect(screen.getByText(/这里的配置只在直连阿里时使用/)).toBeInTheDocument();
@@ -203,15 +221,20 @@ describe("LlmPage — 连 flashasr / 直连阿里", () => {
     const config = makeConfig({ llm: { connectivity_verified: false } });
     const updateConfig = vi.fn();
     render(<LlmPage config={config} updateConfig={updateConfig} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: /启用输出优化/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /启用LLM输出优化/ }));
     expect(updateConfig).not.toHaveBeenCalled();
     expect(screen.getByText(GATE)).toBeInTheDocument();
+    expect(screen.queryByText(MODE_HINT)).not.toBeInTheDocument();
     expect(screen.queryByText(/识别服务的大模型/)).not.toBeInTheDocument();
     expect(invoke).not.toHaveBeenCalledWith("asr_remote_status");
   });
 
   it("P3C-LLM-5: llmCanEnable 纯函数", () => {
-    expect(llmCanEnable("feiyin_server", {})).toBe(true);
+    expect(llmCanEnable("feiyin_server", {}, "configured")).toBe(true);
+    expect(llmCanEnable("feiyin_server", {}, "unconfigured")).toBe(false);
+    expect(llmCanEnable("feiyin_server", {}, "checking")).toBe(false);
+    expect(llmCanEnable("feiyin_server", {}, "unknown")).toBe(false);
+    expect(llmCanEnable("feiyin_server", {})).toBe(false);
     expect(llmCanEnable("fun_asr_realtime", {})).toBe(false);
     expect(
       llmCanEnable("fun_asr_realtime", { connectivity_verified: true, api_url: "u", api_key: "k", model: "m" })

@@ -410,6 +410,10 @@ pub struct PunctuationConfig {
     /// false 时行为与改动前逐字一致（仅短文本剥尾）。默认关。
     #[serde(default = "default_strip_trailing")]
     pub strip_trailing: bool,
+    /// flashasr API.md v1.5.0: 启用增强结巴 / 口水 / 重复词优化（parameters.feiyin.enhanced_disfluency）。
+    /// true 时启用后端增强管线，false 时回落既有保守规则和流程。默认关。
+    #[serde(default)]
+    pub enhanced_disfluency: bool,
 }
 
 fn default_punctuation_enabled() -> bool {
@@ -425,6 +429,7 @@ impl Default for PunctuationConfig {
         Self {
             enabled: default_punctuation_enabled(),
             strip_trailing: default_strip_trailing(),
+            enhanced_disfluency: false,
         }
     }
 }
@@ -502,21 +507,24 @@ pub enum ShortcutConflict {
 /// 哪个功能开关的快捷方式（主程序按键监听 → 控制器）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
-    /// 「启用输出优化」（`llm.enabled`）。
+    /// 「启用LLM输出优化」（`llm.enabled`）。
     LlmToggle,
     /// 「句尾不显示标点符号」（`punctuation.strip_trailing`）。
     StripTrailingToggle,
     /// SC-SCRIPT-489：「中文输出」简体 ↔ 繁体（`audio.chinese_script`）。
     ChineseScriptToggle,
+    /// flashasr API.md v1.5.0：「增强结巴重复词优化」（`punctuation.enhanced_disfluency`）。
+    EnhancedDisfluencyToggle,
 }
 
 impl ShortcutAction {
     /// 全部快捷方式，**顺序即重复时的优先级**（相同组合只有排在前面的生效）。
     /// 设置界面 `SHORTCUT_ACTIONS` 同序。
-    pub const ALL: [ShortcutAction; 3] = [
+    pub const ALL: [ShortcutAction; 4] = [
         ShortcutAction::LlmToggle,
         ShortcutAction::StripTrailingToggle,
         ShortcutAction::ChineseScriptToggle,
+        ShortcutAction::EnhancedDisfluencyToggle,
     ];
 }
 
@@ -533,6 +541,11 @@ fn default_chinese_script_shortcut() -> ShortcutBinding {
     ShortcutBinding::new(VK_RCONTROL, 0x33)
 }
 
+fn default_enhanced_disfluency_shortcut() -> ShortcutBinding {
+    // 与 1/2/3 一致默认使用 右Ctrl+4，避免吃掉浏览器切标签等 左Ctrl+4 组合。
+    ShortcutBinding::new(VK_RCONTROL, 0x34)
+}
+
 /// SC-LLM-485 / SC-PUNCT-486 / SC-SCRIPT-489：功能开关快捷方式。字段定义与 src-tauri/src/config.rs 保持一致。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShortcutsConfig {
@@ -543,6 +556,9 @@ pub struct ShortcutsConfig {
     /// 0.9.6 首包没有此项 ⇒ 读到旧配置补默认 右Ctrl+3。
     #[serde(default = "default_chinese_script_shortcut")]
     pub chinese_script_toggle: ShortcutBinding,
+    /// 旧配置没有此项 ⇒ 补默认 右Ctrl+4。
+    #[serde(default = "default_enhanced_disfluency_shortcut")]
+    pub enhanced_disfluency_toggle: ShortcutBinding,
 }
 
 impl Default for ShortcutsConfig {
@@ -551,6 +567,7 @@ impl Default for ShortcutsConfig {
             llm_toggle: default_llm_toggle_shortcut(),
             strip_trailing_toggle: default_strip_trailing_shortcut(),
             chinese_script_toggle: default_chinese_script_shortcut(),
+            enhanced_disfluency_toggle: default_enhanced_disfluency_shortcut(),
         }
     }
 }
@@ -561,6 +578,7 @@ impl ShortcutsConfig {
             ShortcutAction::LlmToggle => self.llm_toggle,
             ShortcutAction::StripTrailingToggle => self.strip_trailing_toggle,
             ShortcutAction::ChineseScriptToggle => self.chinese_script_toggle,
+            ShortcutAction::EnhancedDisfluencyToggle => self.enhanced_disfluency_toggle,
         }
     }
 }
@@ -583,21 +601,31 @@ impl AppConfig {
         out
     }
 
-    /// 快捷方式切换开关 —— 与设置界面点开关**同一规则**（Gavin「效果等同于用户点击"启用识别输出优化"按钮」）：
-    /// 打开「输出优化」须接口地址 / 密钥 / 模型齐全且通过连接测试（界面 `canEnable`），否则不动、返回 `Blocked`。
-    /// FLASH-P3-C：连 flashasr（`feiyin_server`）时大模型在服务端统一配置 ⇒ 不要求本机 Key / 测试（同界面）。
-    /// 「中文输出」在简体 / 繁体两项之间切换（与界面点另一个单选项相同，无前置条件）。
-    pub fn apply_shortcut(&mut self, action: ShortcutAction) -> ShortcutOutcome {
+    /// 快捷方式切换开关 —— 与设置界面点开关**同一规则**。
+    /// 连 FlashASR（`feiyin_server`）时开启「LLM输出优化」需要服务端已配置/开启（由 `server_llm_configured` 传入）；
+    /// 其它第三方 ASR 模型须本机接口地址 / 密钥 / 模型齐全且通过连接测试；否则不动、返回 `Blocked`。
+    /// 关闭不设闸门。
+    pub fn apply_shortcut_with_server_llm(
+        &mut self,
+        action: ShortcutAction,
+        server_llm_configured: Option<bool>,
+    ) -> ShortcutOutcome {
         match action {
             ShortcutAction::LlmToggle => {
                 if self.llm.enabled {
                     self.llm.enabled = false;
                     ShortcutOutcome::Disabled
-                } else if self.audio.asr_model == "feiyin_server"
-                    || (self.llm.connectivity_verified
-                        && !self.llm.api_url.trim().is_empty()
-                        && !self.llm.api_key.trim().is_empty()
-                        && !self.llm.model.trim().is_empty())
+                } else if self.audio.asr_model == "feiyin_server" {
+                    if server_llm_configured == Some(true) {
+                        self.llm.enabled = true;
+                        ShortcutOutcome::Enabled
+                    } else {
+                        ShortcutOutcome::Blocked
+                    }
+                } else if self.llm.connectivity_verified
+                    && !self.llm.api_url.trim().is_empty()
+                    && !self.llm.api_key.trim().is_empty()
+                    && !self.llm.model.trim().is_empty()
                 {
                     self.llm.enabled = true;
                     ShortcutOutcome::Enabled
@@ -620,7 +648,21 @@ impl AppConfig {
                 };
                 ShortcutOutcome::Switched(self.audio.chinese_script)
             }
+            ShortcutAction::EnhancedDisfluencyToggle => {
+                self.punctuation.enhanced_disfluency = !self.punctuation.enhanced_disfluency;
+                if self.punctuation.enhanced_disfluency {
+                    ShortcutOutcome::Enabled
+                } else {
+                    ShortcutOutcome::Disabled
+                }
+            }
         }
+    }
+
+    /// 无实时服务端探测结果时的快捷方式入口（等价于 `server_llm_configured = None`）。
+    #[allow(dead_code)]
+    pub fn apply_shortcut(&mut self, action: ShortcutAction) -> ShortcutOutcome {
+        self.apply_shortcut_with_server_llm(action, None)
     }
 }
 
@@ -1986,6 +2028,7 @@ mod sc485_tests {
     const RCTRL_1: ShortcutBinding = ShortcutBinding::new(VK_RCONTROL, 0x31);
     const RCTRL_2: ShortcutBinding = ShortcutBinding::new(VK_RCONTROL, 0x32);
     const RCTRL_3: ShortcutBinding = ShortcutBinding::new(VK_RCONTROL, 0x33);
+    const RCTRL_4: ShortcutBinding = ShortcutBinding::new(VK_RCONTROL, 0x34);
 
     fn ready_llm(cfg: &mut AppConfig) {
         cfg.llm.api_url = "https://api.example.com/v1".into();
@@ -2000,11 +2043,13 @@ mod sc485_tests {
         assert_eq!(s.llm_toggle, RCTRL_1);
         assert_eq!(s.strip_trailing_toggle, RCTRL_2);
         assert_eq!(s.chinese_script_toggle, RCTRL_3);
+        assert_eq!(s.enhanced_disfluency_toggle, RCTRL_4);
         // binding() 与字段一一对应，ALL 覆盖全部动作
         for action in ShortcutAction::ALL {
             assert!(s.binding(action).is_valid(), "{action:?}");
         }
         assert_eq!(s.binding(ShortcutAction::ChineseScriptToggle), RCTRL_3);
+        assert_eq!(s.binding(ShortcutAction::EnhancedDisfluencyToggle), RCTRL_4);
     }
 
     #[test]
@@ -2027,6 +2072,7 @@ mod sc485_tests {
         );
         assert_eq!(loaded.shortcuts.strip_trailing_toggle, RCTRL_2);
         assert_eq!(loaded.shortcuts.chinese_script_toggle, RCTRL_3);
+        assert_eq!(loaded.shortcuts.enhanced_disfluency_toggle, RCTRL_4);
     }
 
     #[test]
@@ -2139,7 +2185,8 @@ mod sc485_tests {
             vec![
                 (ShortcutAction::LlmToggle, RCTRL_1),
                 (ShortcutAction::StripTrailingToggle, RCTRL_2),
-                (ShortcutAction::ChineseScriptToggle, RCTRL_3)
+                (ShortcutAction::ChineseScriptToggle, RCTRL_3),
+                (ShortcutAction::EnhancedDisfluencyToggle, RCTRL_4)
             ]
         );
         // 重复 ⇒ 只留「输出优化」
@@ -2148,7 +2195,8 @@ mod sc485_tests {
             cfg.active_shortcuts(),
             vec![
                 (ShortcutAction::LlmToggle, RCTRL_1),
-                (ShortcutAction::ChineseScriptToggle, RCTRL_3)
+                (ShortcutAction::ChineseScriptToggle, RCTRL_3),
+                (ShortcutAction::EnhancedDisfluencyToggle, RCTRL_4)
             ]
         );
         // 录音热键 = 右Ctrl ⇒ 全部失效
@@ -2162,14 +2210,15 @@ mod sc485_tests {
             cfg.active_shortcuts(),
             vec![
                 (ShortcutAction::StripTrailingToggle, RCTRL_2),
-                (ShortcutAction::ChineseScriptToggle, RCTRL_3)
+                (ShortcutAction::ChineseScriptToggle, RCTRL_3),
+                (ShortcutAction::EnhancedDisfluencyToggle, RCTRL_4)
             ]
         );
     }
 
     #[test]
     fn duplicate_priority_follows_all_order() {
-        // 三个相同 ⇒ 只有排最前的生效；前一个失效（冲突 / 未设置）时让给下一个
+        // 相同 ⇒ 只有排最前的生效；前一个失效（冲突 / 未设置）时让给下一个
         let mut cfg = AppConfig::default();
         cfg.hotkey.vk_code = 0x78;
         cfg.hotkey.modifiers = 0;
@@ -2178,7 +2227,8 @@ mod sc485_tests {
             cfg.active_shortcuts(),
             vec![
                 (ShortcutAction::LlmToggle, RCTRL_1),
-                (ShortcutAction::StripTrailingToggle, RCTRL_3)
+                (ShortcutAction::StripTrailingToggle, RCTRL_3),
+                (ShortcutAction::EnhancedDisfluencyToggle, RCTRL_4)
             ]
         );
         cfg.shortcuts.strip_trailing_toggle = ShortcutBinding::new(0, 0);
@@ -2186,7 +2236,8 @@ mod sc485_tests {
             cfg.active_shortcuts(),
             vec![
                 (ShortcutAction::LlmToggle, RCTRL_1),
-                (ShortcutAction::ChineseScriptToggle, RCTRL_3)
+                (ShortcutAction::ChineseScriptToggle, RCTRL_3),
+                (ShortcutAction::EnhancedDisfluencyToggle, RCTRL_4)
             ]
         );
     }
@@ -2246,19 +2297,50 @@ mod sc485_tests {
         assert!(!cfg.llm.enabled);
     }
 
-    /// FLASH-P3-C：连 flashasr 时大模型在服务端 ⇒ 本机没填接口也能用快捷方式打开（同设置界面）。
+    /// 连 FlashASR 时开启输出优化须确认后端 `llm_configured == true`；关闭不受限。
     #[test]
-    fn llm_toggle_no_local_gate_when_connected_to_flashasr() {
+    fn llm_toggle_requires_server_llm_when_connected_to_flashasr() {
         let mut cfg = AppConfig::default();
         cfg.audio.asr_model = "feiyin_server".into();
         cfg.llm.enabled = false;
         cfg.llm.connectivity_verified = false;
         cfg.llm.api_key = String::new();
         assert_eq!(
-            cfg.apply_shortcut(ShortcutAction::LlmToggle),
+            cfg.apply_shortcut_with_server_llm(ShortcutAction::LlmToggle, Some(false)),
+            ShortcutOutcome::Blocked
+        );
+        assert!(!cfg.llm.enabled);
+        assert_eq!(
+            cfg.apply_shortcut_with_server_llm(ShortcutAction::LlmToggle, None),
+            ShortcutOutcome::Blocked
+        );
+        assert!(!cfg.llm.enabled);
+        assert_eq!(
+            cfg.apply_shortcut_with_server_llm(ShortcutAction::LlmToggle, Some(true)),
             ShortcutOutcome::Enabled
         );
         assert!(cfg.llm.enabled);
+        assert_eq!(
+            cfg.apply_shortcut_with_server_llm(ShortcutAction::LlmToggle, Some(false)),
+            ShortcutOutcome::Disabled
+        );
+        assert!(!cfg.llm.enabled);
+    }
+
+    #[test]
+    fn enhanced_disfluency_toggles_freely() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.punctuation.enhanced_disfluency);
+        assert_eq!(
+            cfg.apply_shortcut(ShortcutAction::EnhancedDisfluencyToggle),
+            ShortcutOutcome::Enabled
+        );
+        assert!(cfg.punctuation.enhanced_disfluency);
+        assert_eq!(
+            cfg.apply_shortcut(ShortcutAction::EnhancedDisfluencyToggle),
+            ShortcutOutcome::Disabled
+        );
+        assert!(!cfg.punctuation.enhanced_disfluency);
     }
 
     #[test]
@@ -2303,6 +2385,10 @@ mod sc485_tests {
             line(
                 "DEFAULT_CHINESE_SCRIPT_SHORTCUT",
                 defaults.chinese_script_toggle,
+            ),
+            line(
+                "DEFAULT_ENHANCED_DISFLUENCY_SHORTCUT",
+                defaults.enhanced_disfluency_toggle,
             ),
         ] {
             assert!(
